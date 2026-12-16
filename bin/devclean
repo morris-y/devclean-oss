@@ -1,0 +1,3248 @@
+#!/usr/bin/env python3
+"""devclean: keep disk and RAM in check across ~/Projects (configurable via projects_root).
+
+Default is a dry run (prints what it would do). Pass --apply to act.
+Policy:
+  - Dev servers: personal projects -> stop (if up > 2h); configured company_dirs -> stop if up > 24h.
+    gstack browse daemons -> stop if up > 24h.
+  - Worktrees: remove if no commit and no file change for 1 day (IDLE_WT). Never remove one that is
+    locked, dirty, or holds commits not on any remote. The branch itself is kept. Build output never counts as
+    dirty or as data: dist-electron/, src-tauri/gen/, src-tauri/resources/bin/, .test-build*/ and a
+    node_modules symlink (merged desktop-app worktrees were previously kept for these alone).
+  - Rust build output (git-ignored target/, target-*) in a linked worktree goes once the worktree and the
+    target itself are untouched for 6h and no process has a file in it open or names it.
+    Untracked target*/ with cargo's CACHEDIR.TAG count too. Below 50G free, `--mem` (every 15 min) applies the
+    same rule with 1h. Main checkouts keep theirs. --target-selftest checks each guard with real git and processes.
+  - Caches: prune unreferenced pnpm/uv entries daily; wipe npm/bun caches only when free disk < 50G.
+    Delete .next build dirs untouched for 14 days.
+  - Mutation-test copies (`*mut*` dirs in job tmp or a repo root) are deleted 6 h after their last write
+    when no process holds them. --mut-selftest checks the name match.
+  - Research / scratch data is NEVER deleted, only reported (global rule, all repos):
+    ~/.claude/jobs tmp > 1G, untracked or ignored non-build paths > 200M in any repo,
+    big dirs in ~/.cache that are not tool caches. A worktree holding such files is kept.
+    The report goes to ~/.claude/devclean-reminder.txt, a macOS notification, and every
+    Claude Code session start (hook in ~/.claude/settings.json).
+  - Stale test Apps (`--test-apps`; optional, enabled via config `test_apps`; also run by `--mem` every 15 min
+    and the daily pass): a running bundle matching `test_apps.bundle_prefix` (excluding `test_apps.exempt`) is
+    quit with its companion processes when its worktree is gone, or its branch has no open PR in `test_apps.repo`
+    and it is over 2 h old. SIGTERM, SIGKILL after 10 s; actions logged to ~/Library/Logs/devclean-test-apps.log.
+    `--dry-run` only prints. --test-apps-selftest checks the matcher.
+  - `devclean --watch` exits cleanly outside cmux (Orca has no global selection event).
+    Inside cmux (started by the SessionStart hook): when you select a workspace whose
+    tab showed a session paused from the menu, reopen it there via agents-restore (one attempt).
+  - `devclean --mem` (launchd every 15 min): when swap > 8G or memory pressure is yellow/red,
+    notify at most once an hour and write ~/.claude/devclean-memory.txt: the heaviest processes,
+    each Claude session labelled with its cmux group / workspace / tab title or Orca folder / tab title. Never kills anything.
+    The report opens with 建議處理 (mem_advice): per-session MCP copies, heavy processes named by the session that
+    started them, the user's own heavy apps, sessions over budget. --mem-advice-selftest checks the rules.
+    It also warns (own hourly notification, before swap is hot) when >=3 worktrees compiled Rust within the
+    hour or disk free fell >=15G within the hour, naming the session (build_burst; --build-burst-selftest).
+"""
+import json, os, re, subprocess, sys, time, shutil, signal
+from pathlib import Path
+
+HOME = Path.home()
+
+
+def load_config(path=None):
+    """Load optional JSON config from DEVCLEAN_CONFIG or ~/.config/devclean/config.json."""
+    raw = path if path is not None else (os.environ.get("DEVCLEAN_CONFIG") or str(HOME / ".config/devclean/config.json"))
+    cfg_path = Path(raw).expanduser()
+    if not cfg_path.exists():
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text())
+    except (OSError, ValueError) as e:
+        print(f"devclean: warning: ignoring invalid config {cfg_path}: {e}", file=sys.stderr)
+        return {}
+    if not isinstance(data, dict):
+        print(f"devclean: warning: ignoring non-object config {cfg_path}", file=sys.stderr)
+        return {}
+    return data
+
+
+CONFIG = load_config()
+PROJECTS = Path(os.environ.get("DEVCLEAN_ROOT") or (CONFIG.get("projects_root") if isinstance(CONFIG.get("projects_root"), str) else "") or str(HOME / "Projects")).expanduser()
+JOBS = HOME / ".claude/jobs"
+# Company repos: dev servers there get a 24h grace window instead of 2h. DEVCLEAN_COMPANY (colon-separated) overrides config.
+if "DEVCLEAN_COMPANY" in os.environ:
+    COMPANY = [Path(p).expanduser() for p in os.environ["DEVCLEAN_COMPANY"].split(":") if p]
+else:
+    COMPANY = [Path(p).expanduser() for p in (CONFIG.get("company_dirs") or []) if isinstance(p, str) and p]
+TEST_APPS = CONFIG.get("test_apps") if isinstance(CONFIG.get("test_apps"), dict) else {}
+EXTRA_ORPHAN_HELPERS = [x for x in (CONFIG.get("extra_orphan_helpers") or []) if isinstance(x, str) and x]
+BACKUP_DIR = Path(CONFIG["backup_dir"]).expanduser() if isinstance(CONFIG.get("backup_dir"), str) and CONFIG.get("backup_dir") else None
+BACKUP_PER_FILE_DIRS = {x for x in (CONFIG.get("backup_per_file_dirs") or []) if isinstance(x, str) and x}
+PANE_WRAPPER = CONFIG.get("pane_wrapper") if isinstance(CONFIG.get("pane_wrapper"), dict) else {}
+NAP_BIN = Path(CONFIG["nap_bin"]).expanduser() if isinstance(CONFIG.get("nap_bin"), str) and CONFIG.get("nap_bin") else None
+APPLY = "--apply" in sys.argv and "--dry-run" not in sys.argv
+YES = "--yes" in sys.argv
+LANG = os.environ.get("DEVCLEAN_LANG", "zh-Hant")  # set by DevcleanBar from the panel's language switch
+
+
+def L(hant, hans, en):
+    """Text for dialogs/notifications triggered from the panel. Background reports stay zh-Hant."""
+    return {"zh-Hans": hans, "en": en}.get(LANG, hant)
+  # caller (DevcleanBar) already confirmed natively; osascript dialogs are slow to surface
+REMINDER = HOME / ".claude/devclean-reminder.txt"
+BUILD = {"node_modules", ".next", "dist", "build", ".turbo", ".vercel", ".cache", "coverage",
+         "test-results", "playwright-report", "__pycache__", ".venv", "venv", "target", ".DS_Store",
+         ".pytest_cache", ".mypy_cache", ".ruff_cache", "out", ".expo", ".svelte-kit", "tsconfig.tsbuildinfo",
+         ".claude", ".worktrees", "worktrees", ".yarn", ".husky", ".pnpm-store", "next-env.d.ts"}
+TOOL_CACHES = {"uv", "codex-runtimes", "huggingface", "fontconfig", "pip", "puppeteer", "ms-playwright"}
+remind = []
+# Structured dry-run result for the panel (--plan-json): auto = done at 03:00, decide = kept worktrees.
+PLAN = {"auto": [], "decide": []}
+PLAN_MODE = "--plan-json" in sys.argv
+DEPS = ("node_modules", ".next", ".turbo")  # reinstallable/rebuildable; freed only when git-ignored
+PLAN_FILE = HOME / ".cache/devclean-plan.json"
+NOW = time.time()
+DAY = 86400
+
+
+def sh(*cmd, cwd=None):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    return r.returncode, r.stdout.strip()
+
+
+def act(msg, fn, key="raw", **a):
+    """key/a: a message code the panel renders in its own language (see AUTO in panel.html)."""
+    print(("DO   " if APPLY else "WOULD ") + msg)
+    PLAN["auto"].append({"k": key, "a": a or {"t": msg}})
+    if APPLY:
+        try:
+            fn()
+        except Exception as e:  # keep going; one failure must not stop the rest
+            print("     failed:", e)
+
+
+def short(p):
+    p = str(p)
+    return p[len(str(PROJECTS)) + 1:] if p.startswith(str(PROJECTS) + "/") else p.replace(str(HOME), "~")
+
+
+def under(p, roots):
+    return any(str(p).startswith(str(r) + "/") or str(p) == str(r) for r in roots)
+
+
+def etime_seconds(s):  # ps etime: [[dd-]hh:]mm:ss
+    d, _, rest = s.strip().rpartition("-")
+    parts = [int(x) for x in rest.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    h, m, sec = parts
+    return (int(d) if d else 0) * DAY + h * 3600 + m * 60 + sec
+
+
+def du_mb(p):
+    _, out = sh("du", "-sk", str(p))
+    return int(out.split()[0]) / 1024 if out else 0
+
+
+def non_build_untracked(wt):
+    """Untracked or ignored paths that are not build output: possible research data."""
+    _, out = sh("git", "--no-optional-locks", "-C", str(wt), "status", "--porcelain", "--ignored", "--untracked-files=normal")
+    paths = [l[3:].strip('"').rstrip("/") for l in out.splitlines() if l[:2] in ("??", "!!")]
+    return [p for p in paths if not is_build_path(p) and not Path(p).name.startswith(".env")]
+
+
+def is_build_path(p):
+    return bool(set(Path(p).parts) & BUILD) or any(x in p + "/" for x in APP_BUILD) \
+        or any(x.startswith(("target-", ".test-build")) for x in Path(p).parts) \
+        or p.endswith(".tsbuildinfo")  # cargo --target-dir, App test builds, tsc -b cache (app/.tsbuildinfo kept 8 merged worktrees)
+
+
+def real_changes(porcelain):
+    """`git status --porcelain` lines minus untracked build output (a node_modules symlink escapes `node_modules/`)."""
+    return [l for l in porcelain.splitlines() if l and not (l.startswith("??") and is_build_path(l[3:].strip('"').rstrip("/")))]
+
+
+APP_BUILD = ("dist-electron/", "src-tauri/gen/", "src-tauri/resources/bin/")  # Electron/Tauri build
+# output in desktop-app worktrees previously read as research data, preventing merged worktrees from being removed
+
+
+# ---------- dev servers ----------
+PM2 = shutil.which("pm2") or "/opt/homebrew/bin/pm2"
+
+
+def pm2_apps():
+    if not os.path.exists(PM2):
+        return []
+    import json
+    _, out = sh(PM2, "jlist")
+    try:
+        return json.loads(out)
+    except ValueError:
+        return []
+
+
+def ancestors(pid):
+    seen = []
+    while pid > 1 and len(seen) < 20:
+        seen.append(pid)
+        _, pp = sh("ps", "-o", "ppid=", "-p", str(pid))
+        pid = int(pp) if pp.strip().isdigit() else 0
+    return seen
+
+
+def is_claude_cmd(cmd):
+    """A Claude Code client or its pre-warmed spare: `.../bin/claude ...` or `.../claude/versions/<v> ...`.
+    Claude 2.1.328+ listens on a 127.0.0.1 port, so without this the nightly run took every Claude session older
+    than 2 h in ~/Projects for an idle dev server and ended it."""
+    exe = cmd.split()[0] if cmd.split() else ""
+    return Path(exe).name == "claude" or "/claude/versions/" in exe
+
+
+def dev_servers():
+    # ponytail: only processes listening on a TCP port count as dev servers, so PM2 bots
+    # without a port (e.g. chat/messaging bots) are never touched.
+    print("\n== Dev servers")
+    apps = pm2_apps()
+    by_pid = {a["pid"]: a for a in apps if a.get("pid")}
+    touched_pm2 = False
+    _, out = sh("lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fp")
+    pids = sorted({int(l[1:]) for l in out.splitlines() if l.startswith("p")})
+    for pid in pids:
+        _, cmd = sh("ps", "-o", "command=", "-p", str(pid))
+        _, et = sh("ps", "-o", "etime=", "-p", str(pid))
+        _, cw = sh("lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn")
+        cwd = next((l[1:] for l in cw.splitlines() if l.startswith("n")), "")
+        if not cmd or not et or is_claude_cmd(cmd):
+            continue  # a Claude session is never a dev server; sessions are paused only through devclean's menu
+        age = etime_seconds(et)
+        if "gstack/browse" in cmd:
+            limit = DAY
+        elif under(cwd, [PROJECTS]):
+            limit = DAY if under(cwd, COMPANY) else 2 * 3600
+        else:
+            continue  # not ours (postgres, apps, etc.)
+        if age > limit:
+            app = next((by_pid[a] for a in ancestors(pid) if a in by_pid), None)
+            if app:  # PM2 would just restart a killed process
+                touched_pm2 = True
+                act(f"pm2 stop {app['name']} (up {age // 3600}h) {cwd}",
+                    lambda i=app["pm_id"]: subprocess.run([PM2, "stop", str(i)], capture_output=True, check=True),
+                    "pm2_stop", name=app["name"], h=age // 3600)
+            else:
+                act(f"stop pid {pid} (up {age // 3600}h) {cwd} :: {cmd[:80]}",
+                    lambda p=pid: os.kill(p, signal.SIGTERM),
+                    "stop_pid", path=short(cwd), h=age // 3600)
+    for a in apps:  # stopped entries pointing at deleted worktrees
+        c = a["pm2_env"].get("pm_cwd", "")
+        if a["pm2_env"].get("status") != "online" and under(c, [PROJECTS]) and not os.path.exists(c):
+            touched_pm2 = True
+            act(f"pm2 delete {a['name']} (cwd gone)",
+                lambda i=a["pm_id"]: subprocess.run([PM2, "delete", str(i)], capture_output=True, check=True),
+                "pm2_delete", name=a["name"])
+    if touched_pm2 and APPLY:
+        subprocess.run([PM2, "save"], capture_output=True)  # so a reboot does not resurrect them
+
+
+TEST_RUNNER = re.compile(r"(?:^|[/\s])(?:py\.?test|vitest|jest|mocha)(?:\s|$)|-m pytest\b|\bnode\b.*\s--test\b")
+TEST_LIMIT = 3600  # ponytail: a whole suite takes under a minute in every repo; an hour is always a hang
+
+
+def test_runners(rows=None):
+    """Hung test runners (2026-11-16: a test that patched the global os.write left pytest spinning for two days)."""
+    print("\n== Hung test runners")
+    rows = rows if rows is not None else sh("ps", "-axo", "pid=,etime=,command=")[1].splitlines()
+    hits = []
+    for l in rows:
+        pid, et, cmd = l.split(None, 2)
+        exe = Path(cmd.split()[0]).name
+        if not re.fullmatch(r"python[\d.]*|py\.?test|node|bun|npx|uv|vitest|jest|mocha", exe):
+            continue  # never a claude/codex session or a shell whose prompt merely mentions pytest
+        if TEST_RUNNER.search(cmd) and etime_seconds(et) > TEST_LIMIT and int(pid) != os.getpid():
+            hits.append(int(pid))
+            act(f"stop hung test pid {pid} (up {etime_seconds(et) // 3600}h) :: {cmd[:80]}",
+                lambda p=int(pid): os.kill(p, signal.SIGTERM), "stop_pid", path=cmd[:60], h=etime_seconds(et) // 3600)
+    return hits
+
+
+
+# Detached helpers whose owner is gone (2026-11-16: 47 leaked Codex-plugin brokers held 492 processes and
+# 9.7G of swap). The openai-codex plugin spawns app-server-broker.mjs detached; only its SessionEnd hook
+# stops it, looked up by cwd, which misses for worktree dispatches (upstream openai/codex-plugin-cc #380).
+# ~/.claude/patches/codex-broker-idle-exit.patch makes a broker exit when idle; this is the backstop for
+# plugin versions installed without it.
+BROKER_RE = re.compile(r"/app-server-broker\.mjs serve\b")
+BROKER_MIN_AGE = 900
+BROKER_IDLE_FDS = 4  # measured: an idle broker holds 3 codex stdio pipes + its listener; a client adds one
+# MCP children of a codex app-server. Live ones have a live parent (claude or codex); ppid 1 means the parent
+# died, since none of them detach on their own. Extra patterns can be configured via `extra_orphan_helpers`.
+HELPER_RE = re.compile(r"ChatGPT\.app/.*\b(?:cua_node|node_repl)\b")
+# A verification Electron run from a temp dir (left by a verification session that had ended,
+# peaking at several GB and triggering "out of application memory"). Main binary only; its helpers exit with it.
+TMP_ELECTRON_RE = re.compile(r"^/(?:private/)?tmp/\S+/Electron\.app/Contents/MacOS/Electron(?:\s|$)")
+
+
+def dead_hld(cmd, exists=os.path.exists, cfg=None):
+    """Detached helper daemon (`<helper> serve --dir <path>`) configured via test_apps.helpers.
+    Stopped only when the state dir it serves is gone, never one under /Applications."""
+    cfg = TEST_APPS if cfg is None else cfg
+    helpers = [h for h in (cfg.get("helpers") or ()) if isinstance(h, str) and h]
+    if not helpers:
+        return False
+    hld_re = re.compile(r"/(?:" + "|".join(re.escape(h) for h in helpers) + r") serve --dir (.+?)\s*$")
+    m = hld_re.search(cmd)
+    return bool(m) and not cmd.startswith("/Applications/") and not exists(m[1])
+
+
+def is_mutant_proc(cmd, cfg=None):
+    """Process running out of a mutation-test copy matching test_apps.mutation_dir_prefix."""
+    cfg = TEST_APPS if cfg is None else cfg
+    prefix = cfg.get("mutation_dir_prefix") or ""
+    if not isinstance(prefix, str) or not prefix:
+        return False
+    return bool(re.search(rf"/{re.escape(prefix)}[^/\s]+/app/", cmd))
+NEVER_EXE = re.compile(r"claude|zsh|bash|sh|cmux|orca|login|launchd|[\d.]+")  # [\d.]+: claude's versions/<v> binary
+CODEX_STATE = HOME / ".claude/plugins/data/codex-openai-codex/state"
+CODEX_CACHE = HOME / ".claude/plugins/cache/openai-codex/codex"
+
+
+def unix_fds(pid):
+    """Unix-socket fds of pid, or None when lsof cannot tell (then the broker is left alone)."""
+    rc, out = sh("lsof", "-a", "-p", str(pid), "-U")
+    rows = [l for l in out.splitlines() if l and not l.startswith("COMMAND")]
+    return len(rows) if rows else None
+
+
+def broker_owner_alive(pid):
+    """Whether the Claude session that started broker `pid` still runs: True, False, or None when unknown.
+    The plugin's SessionStart hook exports CODEX_COMPANION_SESSION_ID into Claude's env file, and the broker
+    inherits the companion's env (broker-lifecycle.mjs spawnBrokerProcess). None (no such env, e.g. an older
+    plugin) leaves the decision to the idle guards; it never counts as "owner gone"."""
+    import json
+    m = re.search(r"\bCODEX_COMPANION_SESSION_ID=([0-9a-f-]{36})", sh("ps", "-E", "-o", "command=", "-p", str(pid))[1])
+    if not m:
+        return None
+    for f in (HOME / ".claude/sessions").glob("*.json"):
+        try:
+            e = json.loads(f.read_text())
+            if e.get("sessionId") == m[1] and e.get("pid"):
+                os.kill(int(e["pid"]), 0)
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def codex_busy(cmds=None, state=CODEX_STATE):
+    """True while any Codex plugin work may be using a broker: a companion process, or a queued/running
+    job whose pid is alive."""
+    import json
+    cmds = cmds if cmds is not None else sh("ps", "-axo", "command=")[1].splitlines()
+    if any(re.search(r"codex-companion\.mjs", l) for l in cmds):
+        return True
+    for f in Path(state).glob("*/state.json"):
+        try:
+            jobs = json.loads(f.read_text()).get("jobs") or []
+        except (OSError, ValueError):
+            continue
+        for j in jobs:
+            if j.get("status") in ("queued", "running") and j.get("pid"):
+                try:
+                    os.kill(int(j["pid"]), 0)
+                    return True
+                except (OSError, ValueError):
+                    pass
+    return False
+
+
+def broker_patch_missing():
+    """Path of the newest installed broker when it lacks the idle-exit patch, else None."""
+    vers = sorted(CODEX_CACHE.glob("*/scripts/app-server-broker.mjs"),
+                  key=lambda f: [int(x) if x.isdigit() else 0 for x in f.parts[-3].split(".")])
+    if vers and "CODEX_BROKER_IDLE_MS" not in vers[-1].read_text(errors="replace"):
+        return vers[-1]
+    return None
+
+
+def orphan_helpers(rows=None, fds=unix_fds, busy=codex_busy, owner=broker_owner_alive, cfg=None, extra_helpers=None):
+    """Stop idle orphaned Codex brokers (whole process group) and MCP helpers left without a parent.
+    rows: `ps -axo pid=,ppid=,pgid=,etime=,command=` lines. Returns (broker pids, helper pids)."""
+    print("\n== Orphaned helpers")
+    live = rows is None
+    rows = rows if rows is not None else sh("ps", "-axo", "pid=,ppid=,pgid=,etime=,command=")[1].splitlines()
+    procs = []
+    for l in rows:
+        f = l.split(None, 4)
+        if len(f) == 5 and f[0].isdigit():
+            procs.append((int(f[0]), int(f[1]), int(f[2]), etime_seconds(f[3]), f[4]))
+    brokers = [p for p in procs if BROKER_RE.search(p[4]) and Path(p[4].split()[0]).name == "node"
+               and p[3] > BROKER_MIN_AGE and p[2] == p[0]]  # group leader: the group kill takes its tree
+    hits = []
+    if brokers and busy():
+        print("     Codex work in progress: brokers left alone")
+        brokers = []
+    for pid, _, _, age, cmd in brokers:
+        n = fds(pid)
+        if n is None or n > BROKER_IDLE_FDS or owner(pid):  # its session may still send it work
+            continue
+        hits.append(pid)
+        act(f"stop orphaned Codex broker group {pid} (up {age // 60}m, {n} sockets) :: {cmd[:70]}",
+            lambda p=pid: os.killpg(p, signal.SIGTERM), "stop_pid", path=cmd[:60], h=age // 3600)
+    if hits and APPLY and live:  # their codex children just died; their MCP children are orphans now
+        time.sleep(2)
+        return hits, orphan_helpers_only(sh("ps", "-axo", "pid=,ppid=,pgid=,etime=,command=")[1].splitlines(), cfg=cfg, extra_helpers=extra_helpers)
+    return hits, orphan_helpers_only(rows, cfg=cfg, extra_helpers=extra_helpers)
+
+
+def orphan_helpers_only(rows, cfg=None, extra_helpers=None):
+    extra = EXTRA_ORPHAN_HELPERS if extra_helpers is None else extra_helpers
+    helpers = []
+    for l in rows:
+        f = l.split(None, 4)
+        if len(f) < 5 or not f[0].isdigit():
+            continue
+        pid, ppid, age, cmd = int(f[0]), int(f[1]), etime_seconds(f[3]), f[4]
+        matched = (HELPER_RE.search(cmd) or any(h in cmd for h in extra)
+                   or is_mutant_proc(cmd, cfg=cfg) or TMP_ELECTRON_RE.match(cmd) or dead_hld(cmd, cfg=cfg))
+        if ppid != 1 or age <= BROKER_MIN_AGE \
+                or not matched \
+                or NEVER_EXE.fullmatch(Path(cmd.split()[0]).name):
+            continue
+        helpers.append(pid)
+        act(f"stop orphaned MCP helper {pid} (up {age // 60}m) :: {cmd[:70]}",
+            lambda p=pid: os.kill(p, signal.SIGTERM), "stop_pid", path=cmd[:60], h=age // 3600)
+    return helpers
+
+
+def orphans_selftest():
+    import tempfile
+    old, young = "1-02:00:00", "05:00"
+    node = "/Users/u/.nvm/versions/node/v22/bin/node /Users/u/.claude/plugins/cache/openai-codex/codex/1.0.5/scripts/app-server-broker.mjs serve --endpoint unix:/x"
+    rows = [f"101 1 101 {old} {node}",            # idle orphan: stopped
+            f"102 1 102 {old} {node}",            # a client connected (5 sockets): kept
+            f"103 1 103 {young} {node}",          # too young: kept
+            f"104 1 50 {old} {node}",             # not its group leader: kept (the group kill would hit others)
+            f"105 1 105 {old} /bin/zsh -c {node}",  # a shell that mentions it: kept
+            f"106 1 106 {old} {node}",            # lsof cannot tell: kept
+            f"107 1 107 {old} {node}",            # idle, but its Claude session is alive: kept
+            f"108 1 108 {old} {node}",            # idle, session id env missing (older plugin): stopped
+            f"201 1 201 {old} /Applications/acme-tool.app/Contents/MacOS/acme-tool mcp search",          # orphan: stopped when configured
+            f"202 900 202 {old} /Applications/acme-tool.app/Contents/MacOS/acme-tool mcp search",        # live parent: kept
+            f"203 1 203 {young} /Applications/acme-tool.app/Contents/MacOS/acme-tool mcp search",        # too young: kept
+            f"204 1 204 {old} /Applications/ChatGPT.app/Contents/Resources/cua_node --import x",         # orphan: stopped
+            f"205 1 205 {old} /Applications/ChatGPT.app/Contents/Resources/node_repl",                   # orphan: stopped
+            f"206 1 206 {old} /bin/zsh -c acme-tool mcp search",                                         # shell: kept
+            f"207 1 207 {old} claude --mcp acme-tool mcp search"]                                        # claude: kept
+    fds = {101: 4, 102: 5, 103: 4, 104: 4, 105: 4, 106: None, 107: 4, 108: 4}.get
+    owner = {101: False, 107: True, 108: None}.get
+    extra = ["acme-tool mcp search"]
+    got = orphan_helpers(rows, fds, lambda: False, owner, cfg={}, extra_helpers=extra)
+    assert got == ([101, 108], [201, 204, 205]), got
+    assert orphan_helpers(rows, fds, lambda: True, owner, cfg={}, extra_helpers=extra) == ([], [201, 204, 205])
+    # Without extra_orphan_helpers, only built-in generic patterns match (204, 205)
+    assert orphan_helpers(rows, fds, lambda: True, owner, cfg={}, extra_helpers=[]) == ([], [204, 205])
+    with tempfile.TemporaryDirectory() as d:
+        assert not codex_busy(["node server.js"], d)
+        assert codex_busy(["node /x/codex-companion.mjs task"], d)
+        Path(d, "w1").mkdir()
+        Path(d, "w1/state.json").write_text(json.dumps({"jobs": [{"status": "completed", "pid": os.getpid()},
+                                                                  {"status": "running", "pid": 999999}]}))
+        assert not codex_busy([], d)  # a running job whose pid is dead is a stale record
+        Path(d, "w1/state.json").write_text(json.dumps({"jobs": [{"status": "queued", "pid": os.getpid()}]}))
+        assert codex_busy([], d)
+    print("orphans-selftest ok")
+
+
+def warn_broker_patch():
+    f = broker_patch_missing()
+    if f:
+        msg = f"Codex broker idle-exit patch missing in {short(f)}: re-apply ~/.claude/patches/codex-broker-idle-exit.patch"
+        print("WARN " + msg)
+        osa(f'display notification "{L("Codex broker 修補不見了，請重新套用", "Codex broker 补丁不见了，请重新应用", "Codex broker patch missing, re-apply it")}" with title "devclean"')
+
+
+# Runaway test workers (launchd every 5 min, `--test-guard`). A mutated guard can spin a vitest worker up to
+# 3-13 GB and push a 16 GB Mac into swap within ~20 min. A normal worker stays at 100-300 MB.
+GUARD_WORKER_MB = 1536
+GUARD_SWAP_MB = 8192
+GUARD_LOG = HOME / "Library/Logs/devclean-test-guard.log"
+VITEST_WORKER_RE = re.compile(r"\bvitest\b")
+
+
+def memory_tight():
+    """(tight, why): memory pressure at warn or worse, or swap use over 8 GB. Not used/total: macOS grows the
+    swap file to fit, so that ratio sits near 90% even on a calm machine (87% right after the 2026-11-20 fix)."""
+    used = float(re.search(r"used = ([\d.]+)M", sh("sysctl", "-n", "vm.swapusage")[1])[1])
+    level = int(sh("sysctl", "-n", "kern.memorystatus_vm_pressure_level")[1] or 1)  # 1 normal, 2 warn, 4 critical
+    return level >= 2 or used >= GUARD_SWAP_MB, f"pressure {level}, swap {used / 1024:.1f}G"
+
+
+def runaway_tests(rows, mem):
+    """Pids of vitest worker processes (node running vitest) using over 1.5 GB, compressed pages included.
+    rows: "pid command" lines; mem: pid -> MB."""
+    out = []
+    for l in rows:
+        pid, cmd = l.split(None, 1)
+        if Path(cmd.split()[0]).name == "node" and VITEST_WORKER_RE.search(cmd) and mem.get(int(pid), 0) > GUARD_WORKER_MB:
+            out.append(int(pid))
+    return out
+
+
+def test_guard():
+    tight, why = memory_tight()
+    if not tight:
+        return []  # the common case: two sysctl calls and done
+    rows = [l.strip() for l in sh("ps", "-axo", "pid=,command=")[1].splitlines() if VITEST_WORKER_RE.search(l)]
+    if not rows:
+        return []
+    mem = {}  # top's MEM includes compressed pages; ps RSS showed ~100 MB for a 2.9 GB worker
+    for l in sh("top", "-l", "1", "-stats", "pid,mem", *sum((["-pid", l.split()[0]] for l in rows), []))[1].splitlines():
+        m = re.match(r"\s*(\d+)\s+([\d.]+)([KMG])", l)
+        if m:
+            mem[int(m[1])] = float(m[2]) * {"K": 1 / 1024, "M": 1, "G": 1024}[m[3]]
+    hits = runaway_tests(rows, mem)
+    with open(GUARD_LOG, "a") as log:
+        for pid in hits:
+            cwd = pid_cwd(pid).replace(str(HOME), "~")
+            try:
+                os.kill(pid, signal.SIGKILL)  # a worker stuck in a sync loop ignores nothing else in time
+                done = "killed"
+            except OSError as e:
+                done = f"kill failed: {e}"
+            log.write(f"{time.strftime('%F %T')} {done} vitest worker pid {pid} {mem[pid] / 1024:.1f}G  {cwd}  ({why})\n")
+    if hits:
+        osa(f'display notification "{L("停掉失控的測試程序 ", "停掉失控的测试进程 ", "Stopped runaway test workers: ")}{len(hits)}{L(" 個（記憶體緊）", " 个（内存紧）", " (memory tight)")}" with title "devclean"')
+    return hits
+
+
+def test_guard_selftest():
+    node = "/Users/x/.nvm/versions/node/v22.20.0/bin/node --experimental-import-meta-resolve --require /p/node_modules/.pnpm/vitest@4.1.8/x"
+    rows = [f"1 {node}",                                             # runaway worker: stopped
+            f"2 {node}",                                             # normal worker: kept
+            "3 node ./node_modules/.bin/../vitest/vitest.mjs run",   # big main runner: stopped (same runaway risk)
+            "4 /bin/zsh -c pnpm vitest run",                         # shell, not node: kept
+            "5 /usr/local/bin/node server.js --port 4000",           # big node, not vitest: kept
+            "6 node /p/node_modules/vitest/dist/workers/forks.js"]   # older worker path, exactly at the line: kept
+    mem = {1: 2900, 2: 180, 3: 1600, 4: 3000, 5: 4000, 6: 1536}
+    got = runaway_tests(rows, mem)
+    assert got == [1, 3], got
+    # the nightly dev-server sweep must never take a Claude session for a dev server
+    assert is_claude_cmd("/Users/u/.local/bin/claude --settings /x.json --resume 953bc8a3")
+    assert is_claude_cmd("/Users/u/.local/share/claude/versions/2.1.328 --dangerously-skip-permissions")
+    assert not is_claude_cmd("node /p/node_modules/.bin/next dev --port 3000")
+    assert not is_claude_cmd("bun run /Users/u/.claude/skills/gstack/browse/src/server.ts")
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        def t(*lines):
+            p = Path(d) / "s.jsonl"
+            p.write_text("".join(l + "\n" for l in lines))
+            return code_mode(p)
+        on, off = '{"type":"repl-mode","replMode":true}', '{"type":"repl-mode","replMode":false}'
+        assert t('{"type":"user"}', on)
+        assert not t(on, off)  # last record wins
+        assert not t('{"type":"user","message":"replMode":true}')  # only repl-mode records count
+        assert not code_mode(Path(d) / "missing.jsonl") and not code_mode(None)
+    a, b = "edb14e1d-3013-4f0f-a5d1-2fbb55ae8442", "6ca963f7-1b44-4dd0-bec4-a1fd20dd7d18"
+    fork = f"/x/versions/2.1.332 --session-id {b} --fork-session --resume /u/.claude/projects/-p/{a}.jsonl --x"
+    assert forked_to_bg(a, fork) == b and forked_to_bg(b, fork) is None
+    assert forked_to_bg(a, f"claude --resume /u/.claude/projects/-p/{a}.jsonl") is None  # a plain resume is no fork
+    with tempfile.TemporaryDirectory() as d:
+        live_dir = str(Path(d) / "My Data")
+        os.mkdir(live_dir)
+        hld = "/x/.wt-1/app/src-tauri/target/release/bundle/macos/Acme Verify.app/Contents/Resources/resources/bin/acme-hld serve --dir "
+        rows = [f"11 1 11 2-00:00:00 {hld}{d}/gone",
+                f"12 1 12 2-00:00:00 {hld}{live_dir}",
+                f"13 1 13 2-00:00:00 /Applications/Acme.app/Contents/Resources/resources/bin/acme-hld serve --dir {d}/gone",
+                "14 1 14 1-17:00:00 /private/var/folders/T/acme-mutate-iwsTcI/app/src-tauri/target/debug/acme-desktop --ptyd /x/ptyd.sock",
+                "15 777 15 1-17:00:00 /private/var/folders/T/acme-mutate-iwsTcI/app/src-tauri/target/debug/acme-desktop --ptyd /x/ptyd.sock",
+                "16 1 16 00:05:00 /private/var/folders/T/acme-mutate-abc/app/src-tauri/target/debug/acme-desktop --ptyd /x/p.sock",
+                "17 1 17 1-00:00:00 /u/.nvm/bin/node /private/var/folders/T/acme-mutate-abc/app/.test-build/errors-acme.cjs portfolio",
+                "18 1 18 1-00:00:00 /bin/zsh -c node /private/var/folders/T/acme-mutate-abc/app/x.cjs",
+                "19 1 19 03:43:49 /private/tmp/acmev-cv/electron-44.9.3/Electron.app/Contents/MacOS/Electron --remote-debugging-port=0 /private/tmp/acmev-cv/build",
+                "20 1 20 00:05:00 /tmp/x/Electron.app/Contents/MacOS/Electron /tmp/x/build",
+                "21 1 21 03:00:00 /Applications/Foo.app/Contents/Frameworks/Electron.app/Contents/MacOS/Electron",
+                "22 900 22 03:00:00 /private/tmp/y/Electron.app/Contents/MacOS/Electron /private/tmp/y/b"]
+        acme_cfg = {"helpers": ["acme-hld"], "mutation_dir_prefix": "acme-mutate-"}
+        global APPLY
+        was, APPLY = APPLY, False
+        try:
+            assert orphan_helpers_only(rows, cfg=acme_cfg, extra_helpers=[]) == [11, 14, 17, 19], orphan_helpers_only(rows, cfg=acme_cfg, extra_helpers=[])
+            # Without test_apps config, only generic temp Electron (19) matches
+            assert orphan_helpers_only(rows, cfg={}, extra_helpers=[]) == [19], orphan_helpers_only(rows, cfg={}, extra_helpers=[])
+        finally:
+            APPLY = was
+    print("test-guard-selftest ok")
+
+
+# ---------- stale test Apps (optional, enabled via config "test_apps") ----------
+# Verification bundles launched from worktrees can pile up with their companion processes.
+# Quit one once its PR no longer needs it: its worktree is gone, or the worktree's branch has no open PR
+# and the instance is over 2 h old. Exempt bundles (daily app, dev build) and target/debug/<dev_binary>
+# are never touched. Only stops processes; bundles, data dirs and worktrees stay.
+TEST_APP_MIN_AGE = 2 * 3600
+TEST_APP_LOG = HOME / "Library/Logs/devclean-test-apps.log"
+TEST_APP_RE = re.compile(r"^(/.*?\.app)/Contents/")
+TEST_APP_ROOT_RE = re.compile(r"^(.*?/(?:\.wt-[^/]+|\.claude/worktrees/[^/]+))(?:/|$)")
+
+
+def bundle_id_of(bundle, pid):
+    rc, out = sh("/usr/libexec/PlistBuddy", "-c", "Print CFBundleIdentifier", f"{bundle}/Contents/Info.plist")
+    if rc == 0 and out:
+        return out
+    m = re.search(r'bundleID="([^"]+)"', sh("lsappinfo", "info", str(pid))[1])
+    return m[1] if m else None
+
+
+def worktree_root(bundle):
+    m = TEST_APP_ROOT_RE.match(bundle)
+    return m[1] if m else None
+
+
+def git_head(root):
+    rc, out = sh("git", "-C", root, "rev-parse", "--abbrev-ref", "HEAD")
+    if rc != 0:
+        return None, None
+    sha = sh("git", "-C", root, "rev-parse", "HEAD")[1]
+    return (None if out == "HEAD" else out), sha
+
+
+def is_qa_scratch(p):
+    """Hands-on test screenshots (.handson*/, shots/): disposable once the PR merged."""
+    return any(x.startswith(".handson") or x == "shots" for x in Path(p).parts)
+
+
+def merged_pr(wt, branch):
+    """True only when GitHub says this branch has a merged PR; any doubt (no branch, gh failed) is False."""
+    if not branch:
+        return False
+    rc, out = sh("env", "-u", "GH_TOKEN", "gh", "pr", "list", "--head", branch, "--state", "merged",
+                 "--json", "number", "--jq", "length", cwd=str(wt))
+    return rc == 0 and out.isdigit() and int(out) > 0
+
+
+def open_pr_for(branch, sha, repo=None):
+    """True/False, or None when GitHub could not be asked (then the instance is kept)."""
+    repo = TEST_APPS.get("repo") if repo is None else repo
+    if not repo:
+        return None
+    if branch:
+        rc, out = sh("env", "-u", "GH_TOKEN", "gh", "pr", "list", "--repo", repo, "--head", branch,
+                     "--state", "open", "--json", "number", "--jq", "length")
+    else:
+        rc, out = sh("env", "-u", "GH_TOKEN", "gh", "api", f"repos/{repo}/commits/{sha}/pulls",
+                     "--jq", '[.[] | select(.state == "open")] | length')
+    return int(out) > 0 if rc == 0 and out.isdigit() else None
+
+
+def stale_test_apps(rows, bundle_id=bundle_id_of, exists=os.path.exists, head=git_head, has_pr=None, cfg=None):
+    """rows: `ps -axo pid=,ppid=,etime=,command=` lines. Returns one dict per stale test App: bundle, main pid,
+    companion pids (ptyd and configured helpers: every process running out of the same bundle), age, worktree, reason."""
+    cfg = TEST_APPS if cfg is None else cfg
+    prefix = cfg.get("bundle_prefix") or ""
+    if not isinstance(prefix, str) or not prefix:
+        return []
+    exempt = set(cfg.get("exempt") or ())
+    dev_bin = cfg.get("dev_binary") or ""
+    dev_re = re.compile(rf"(?:^|/)target/debug/{re.escape(dev_bin)}(?:\s|$)") if isinstance(dev_bin, str) and dev_bin else None
+    helpers = [h for h in (cfg.get("helpers") or ()) if isinstance(h, str) and h]
+    repo = cfg.get("repo") or ""
+    if has_pr is None:
+        has_pr = lambda b, s, r=repo: open_pr_for(b, s, repo=r)
+    groups = {}
+    for l in rows:
+        f = l.split(None, 3)
+        if len(f) < 4 or not f[0].isdigit() or (dev_re and dev_re.search(f[3])):
+            continue
+        m = TEST_APP_RE.match(f[3])
+        if m:
+            groups.setdefault(m[1], []).append((int(f[0]), etime_seconds(f[2]), f[3]))
+    out = []
+    for bundle, procs in sorted(groups.items()):
+        main = [p for p in procs if "--ptyd" not in p[2] and not any(h in p[2] for h in helpers) and "/Contents/MacOS/" in p[2]]
+        bid = bundle_id(bundle, (main or procs)[0][0])
+        if not bid or not bid.startswith(prefix) or bid in exempt:
+            continue
+        root = worktree_root(bundle)
+        age = max(p[1] for p in procs)
+        if root is None:
+            continue
+        if not exists(root):
+            reason = "worktree gone"
+        elif age <= TEST_APP_MIN_AGE:
+            continue
+        else:
+            branch, sha = head(root)
+            pr = has_pr(branch, sha) if (branch or sha) else None
+            if pr is not False:
+                continue
+            reason = f"no open PR for {branch or 'detached ' + sha[:8]}, up {age // 3600}h"
+        out.append({"bundle": bundle, "name": Path(bundle).stem, "id": bid, "main": [p[0] for p in main],
+                    "companions": [p[0] for p in procs if p not in main], "age": age, "root": root, "reason": reason})
+    return out
+
+
+def stop_pid(pid, wait=10):
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return "gone"
+    for _ in range(wait):
+        time.sleep(1)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return "quit"
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return "quit"
+    return "killed after 10s"
+
+
+def test_apps(rows=None, cfg=None):
+    cfg = TEST_APPS if cfg is None else cfg
+    if not cfg.get("bundle_prefix"):
+        return []
+    print("\n== Stale test Apps")
+    rows = rows if rows is not None else sh("ps", "-axo", "pid=,ppid=,etime=,command=")[1].splitlines()
+    hits = stale_test_apps(rows, cfg=cfg)
+    for h in hits:
+        what = f"{h['name']} ({h['id']}) main {h['main']} companions {h['companions']} worktree {short(h['root'])}: {h['reason']}"
+        print(("DO   quit " if APPLY else "WOULD quit ") + what)
+        if APPLY:
+            results = [f"{p} {stop_pid(p)}" for p in h["main"] + h["companions"]]
+            with open(TEST_APP_LOG, "a") as log:
+                log.write(f"{time.strftime('%F %T')} quit {what} -> {', '.join(results)}\n")
+    return hits
+
+
+def test_apps_selftest():
+    daily = "/Applications/Acme.app/Contents/MacOS/acme-desktop"
+    wt = "/p/acme-app/.wt-1211-c"
+    gone = "/p/acme-app/.wt-1200-gone"
+    old = "1-02:00:00"
+    acme_cfg = {
+        "bundle_prefix": "com.acme.desktop.",
+        "exempt": ["com.acme.desktop.app", "com.acme.desktop.dev"],
+        "repo": "acme-org/acme-app",
+        "dev_binary": "acme-desktop",
+        "helpers": ["acme-hld"],
+    }
+
+    def app(root, name):
+        return f"{root}/app/src-tauri/target/release/bundle/macos/{name}.app/Contents"
+
+    rows = [f"1 1 12-09:09:04 {daily} --ptyd /u/Library/Application Support/com.acme.desktop.app/ptyd.sock",
+            f"2 1 {old} {daily}",
+            f"3 2 {old} /Applications/Acme.app/Contents/Resources/resources/bin/acme-hld serve --dir /u/x/data",
+            f"4 1 {old} {app(gone, 'Shipped Id')}/MacOS/acme-desktop",
+            f"5 4 {old} {app(wt, 'Acme Verify C')}/MacOS/acme-desktop",
+            f"6 1 {old} {app(wt, 'Acme Verify C')}/MacOS/acme-desktop --ptyd /h/.acmev/c/ptyd.sock",
+            f"7 5 {old} {app(wt, 'Acme Verify C')}/Resources/resources/bin/acme-hld serve --dir /h/.acmev/c/data",
+            f"8 1 {old} {app('/p/acme-app/.wt-open', 'Acme Verify O')}/MacOS/acme-desktop",
+            f"9 1 {old} {app('/p/acme-app/.wt-merged', 'Acme Verify M')}/MacOS/acme-desktop",
+            f"10 1 {old} {app('/p/acme-app/.wt-merged', 'Acme Verify M')}/MacOS/acme-desktop --ptyd /h/.acmev/m/ptyd.sock",
+            f"11 1 01:00:00 {app('/p/acme-app/.wt-young', 'Acme Verify Y')}/MacOS/acme-desktop",
+            f"12 1 {old} {app('/p/acme-app/.wt-askfail', 'Acme Verify F')}/MacOS/acme-desktop",
+            f"13 1 {old} {app('/p/acme-app/.wt-notest', 'Other App')}/MacOS/other",
+            f"14 1 {old} target/debug/acme-desktop",
+            f"15 1 {old} /p/acme-app/.wt-1211-it/app/src-tauri/target/debug/acme-desktop"]
+    ids = {"Shipped Id": "com.acme.desktop.app", "Acme": "com.acme.desktop.app",
+           "Acme Verify C": "com.acme.desktop.verify", "Acme Verify O": "com.acme.desktop.verify",
+           "Acme Verify M": "com.acme.desktop.verify", "Acme Verify Y": "com.acme.desktop.verify",
+           "Acme Verify F": "com.acme.desktop.verify", "Other App": "com.example.other"}
+    heads = {wt: ("feat/c", "aaaa1111"), "/p/acme-app/.wt-open": ("feat/open", "bbbb2222"),
+             "/p/acme-app/.wt-merged": ("feat/merged", "cccc3333"), "/p/acme-app/.wt-young": ("feat/young", "dddd4444"),
+             "/p/acme-app/.wt-askfail": ("feat/askfail", "eeee5555")}
+    prs = {"feat/c": False, "feat/open": True, "feat/merged": False, "feat/young": False, "feat/askfail": None}
+    # Disabled by default when test_apps config is empty
+    assert stale_test_apps(rows, bundle_id=lambda b, pid: ids[Path(b).stem],
+                           exists=lambda p: p != gone, head=lambda r: heads[r], has_pr=lambda b, s: prs[b], cfg={}) == []
+    got = stale_test_apps(rows, bundle_id=lambda b, pid: ids[Path(b).stem],
+                          exists=lambda p: p != gone, head=lambda r: heads[r], has_pr=lambda b, s: prs[b], cfg=acme_cfg)
+    by = {g["name"]: g for g in got}
+    assert sorted(by) == ["Acme Verify C", "Acme Verify M"], sorted(by)
+    assert by["Acme Verify C"]["main"] == [5] and by["Acme Verify C"]["companions"] == [6, 7], by["Acme Verify C"]
+    assert by["Acme Verify M"]["main"] == [9] and by["Acme Verify M"]["companions"] == [10]
+    assert by["Acme Verify M"]["reason"].startswith("no open PR for feat/merged")
+    got = stale_test_apps(rows[:5] + rows[:0], bundle_id=lambda b, pid: ids[Path(b).stem],
+                          exists=lambda p: p != gone and p != wt, head=lambda r: heads[r], has_pr=lambda b, s: True, cfg=acme_cfg)
+    assert [g["name"] for g in got] == ["Acme Verify C"] and got[0]["reason"] == "worktree gone", got
+    assert all(98125 not in g["companions"] + g["main"] for g in got)
+    print("test-apps-selftest ok")
+
+
+# ---------- worktrees ----------
+def repos():
+    for root, dirs, _ in os.walk(PROJECTS):
+        depth = Path(root).relative_to(PROJECTS).parts
+        if ".git" in dirs and Path(root, ".git").is_dir():
+            yield Path(root)
+        dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", ".claude", ".next", "worktrees")
+                   and len(depth) < 3]
+
+
+IDLE_WT = DAY  # pushed worktrees go after 1 idle day (was 7); disk fills quickly with Rust targets
+IDLE_TARGET = 6 * 3600  # parallel agent worktrees can fill 50G+ of targets within 2 days
+LOW_DISK_GB, LOW_DISK_IDLE = 50, 3600  # same day they filled 65G in 5h (target-<name> per run): every 15 min
+                                       # below 50G free, targets idle 1h go (all other guards unchanged)
+
+
+def is_build_output(wt, t):
+    """target/ or target-*/ the next build recreates: git-ignored, or untracked with cargo's CACHEDIR.TAG
+    (agents' `--target-dir target-<name>` is often not in .gitignore)."""
+    if sh("git", "-C", str(wt), "check-ignore", "-q", str(t))[0] == 0:
+        return True
+    try:
+        cargo = "cargo" in (t / "CACHEDIR.TAG").read_text(errors="ignore")
+    except OSError:
+        return False
+    return cargo and not sh("git", "-C", str(wt), "ls-files", "--", str(t))[1]
+
+
+def open_paths(lsof_fpn, skip):
+    """Paths from `lsof -Fpn` output, minus those of pids in skip."""
+    out, pid = [], None
+    for l in lsof_fpn.splitlines():
+        if l.startswith("p"):
+            pid = l[1:]
+        elif l.startswith("n/") and pid not in skip:
+            out.append(l[1:])
+    return out
+
+
+def is_watcher_or_shell(cmd):
+    """cmd: [command line] or []. True for git fsmonitor and bare shells (zsh/bash/sh, login `-zsh`)."""
+    if not cmd:
+        return False
+    return "fsmonitor--daemon" in cmd[0] or Path(cmd[0].split()[0].lstrip("-")).name in ("zsh", "bash", "sh")
+
+
+def busy_now():
+    """(paths every process has open, incl. cwd, running test binaries and cargo's lock; all command lines).
+    `git fsmonitor--daemon` only watches: Claude sessions leave one per worktree they touched (144 on
+    2026-12-14), and counting its cwd kept every target while disk fell to 7G. A shell only sits in a
+    directory (a paused session's Orca tab keeps its `zsh -l`): a build or test it starts is a child that
+    opens target files itself, so that child still counts."""
+    _, ps = sh("ps", "-axo", "pid=,command=")
+    skip = {l.split(None, 1)[0] for l in ps.splitlines() if is_watcher_or_shell(l.split(None, 1)[1:])}
+    cmds = "\n".join(l.split(None, 1)[1] for l in ps.splitlines() if len(l.split(None, 1)) == 2)
+    return open_paths(sh("lsof", "-Fpn")[1], skip), cmds
+
+
+def wt_last(wt, last):
+    """Newest of `last` (commit/index time) and the mtime of every uncommitted file: edits without git count."""
+    _, out = sh("git", "--no-optional-locks", "-C", str(wt), "status", "--porcelain", "--untracked-files=all")
+    for l in out.splitlines():
+        if any(x == "target" or x.startswith("target-") for x in Path(l[3:].strip('"')).parts):
+            continue  # build files: target_blocker checks those, and there can be 100k of them
+        try:
+            last = max(last, (wt / l[3:].strip('"').split(" -> ")[-1]).lstat().st_mtime)
+        except OSError:
+            pass  # deleted file
+    return last
+
+
+def target_blocker(wt, t, last, busy, keep_globs=None):
+    """Why build output t must stay, or None. Any doubt keeps it: a build or a test may be mid-run."""
+    if NOW - last < IDLE_TARGET:
+        return f"worktree touched < {IDLE_TARGET // 3600}h ago"
+    globs = (TEST_APPS.get("keep_target_globs") or []) if keep_globs is None else keep_globs
+    for pat in globs:
+        if isinstance(pat, str) and pat and any(t.glob(pat)):
+            return f"holds protected build artifact ({pat})"
+    newest = t.stat().st_mtime  # cargo writes new files in deps/, .fingerprint/, incremental/ on every build
+    for root, dirs, files in os.walk(t):
+        if len(Path(root).relative_to(t).parts) >= 4:
+            dirs[:] = []
+        for n in dirs + files:
+            try:
+                newest = max(newest, os.lstat(os.path.join(root, n)).st_mtime)
+            except OSError:
+                pass
+    if NOW - newest < IDLE_TARGET:
+        return f"built < {IDLE_TARGET // 3600}h ago"
+    paths, cmds = busy
+    if any(under(p, [wt]) for p in paths):
+        return "a process has it open"
+    if re.search(re.escape(str(wt)) + r"(/|\s|$)", cmds, re.M):
+        return "a running command names it"
+    return None
+
+
+def clean_targets(wt, last, busy):
+    for t in build_outputs(wt):  # only cache: the next build makes it again
+        if why := target_blocker(wt, t, last, busy):
+            print(f"KEEP  {short(t)} ({why})")
+        else:
+            act(f"remove build output {short(t)} ({du_mb(t) / 1024:.1f}G)", lambda t=t: shutil.rmtree(t))
+
+
+def build_outputs(wt):
+    """Git-ignored Rust build dirs (target, target-*) in a worktree: the next build makes them again."""
+    out = []
+    for root, dirs, _ in os.walk(wt):
+        depth, keep = len(Path(root).relative_to(wt).parts), []
+        for d in dirs:
+            if d == "target" or d.startswith("target-"):
+                if is_build_output(wt, Path(root, d)):
+                    out.append(Path(root, d))
+            elif d not in (".git", "node_modules") and depth < 4:
+                keep.append(d)
+        dirs[:] = keep
+    return out
+
+
+def worktrees():
+    print("\n== Worktrees")
+    seen = set()
+    _, out = sh("lsof", "-a", "-d", "cwd", "-Fn")  # a process running inside a worktree keeps it whole
+    cwds = [l[1:] for l in out.splitlines() if l.startswith("n")]
+    busy = busy_now()
+    for repo in repos():
+        if APPLY:
+            sh("git", "-C", str(repo), "worktree", "prune")  # drop entries whose folder is gone
+        _, out = sh("git", "-C", str(repo), "worktree", "list", "--porcelain")
+        blocks = [b for b in out.split("\n\n") if b][1:]  # first block = main checkout
+        main_extra = set(non_build_untracked(repo)) if len(blocks) else set()
+        for b in blocks:
+            info = dict((l.split(" ", 1) + [""])[:2] for l in b.splitlines())
+            wt = Path(info["worktree"])
+            if not wt.exists() or "locked" in info or wt in seen:
+                continue
+            seen.add(wt)
+            # age first: `git status` below can touch the index and reset its mtime
+            _, gitdir = sh("git", "-C", str(wt), "rev-parse", "--git-dir")
+            _, ct = sh("git", "-C", str(wt), "log", "-1", "--format=%ct")
+            idx = Path(gitdir if os.path.isabs(gitdir) else wt / gitdir, "index")
+            last = max(int(ct or 0), idx.stat().st_mtime if idx.exists() else 0)
+            if NOW - last < IDLE_WT:  # too fresh to remove; its Rust build output may still go
+                if NOW - last >= IDLE_TARGET:
+                    clean_targets(wt, wt_last(wt, last), busy)
+                continue
+            if any(under(c, [wt]) for c in cwds):
+                print(f"KEEP  {wt} (a process runs in it)")
+                continue
+            _, porcelain = sh("git", "--no-optional-locks", "-C", str(wt), "status", "--porcelain")
+            dirty = real_changes(porcelain)
+            _, unpushed = sh("git", "-C", str(wt), "rev-list", "--count", "HEAD", "--not", "--remotes")
+            # same small ignored path in the main checkout = generated artifact, not research data
+            extra = [x for x in non_build_untracked(wt)
+                     if x not in main_extra or du_mb(wt / x) > 5]
+            if extra and all(map(is_qa_scratch, extra)) and not dirty and unpushed in ("", "0") \
+                    and merged_pr(wt, info.get("branch", "").removeprefix("refs/heads/")):
+                extra = []  # only test screenshots left, and the PR merged
+            if dirty or extra or unpushed not in ("", "0"):
+                why = "dirty" if dirty else f"{unpushed} unpushed commits" if unpushed not in ("", "0") \
+                    else "untracked data: " + ", ".join(extra[:3])
+                print(f"KEEP  {wt} ({why}, idle {int((NOW - last) // DAY)}d)")
+                clean_targets(wt, wt_last(wt, last), busy)  # kept for its work, but its build output is only cache
+                if PLAN_MODE:
+                    deps = [{"dir": d, "mb": round(du_mb(wt / d))} for d in DEPS
+                            if (wt / d).is_dir() and sh("git", "-C", str(wt), "check-ignore", "-q", d)[0] == 0]
+                    kind = "dirty" if dirty else "unpushed" if unpushed not in ("", "0") else "untracked"
+                    PLAN["decide"].append({"path": str(wt), "repo": short(repo), "name": wt.name, "kind": kind,
+                                           "branch": info.get("branch", "").removeprefix("refs/heads/") or "(detached)",
+                                           "unpushed": int(unpushed or 0), "files": extra[:5],
+                                           "idle": int((NOW - last) // DAY), "mb": round(du_mb(wt)), "deps": deps})
+                continue
+            act(f"remove worktree {wt} (idle {int((NOW - last) // DAY)}d, branch {info.get('branch', 'detached')})",
+                lambda w=wt, r=repo, f=bool(porcelain.strip()): remove_worktree(r, w, f),
+                "rm_worktree", path=short(wt), d=int((NOW - last) // DAY))
+        for d in orphan_worktrees(repo, seen):
+            seen.add(d)
+            print(f"KEEP  {d} (orphan: .git points to a missing admin dir)")
+            if PLAN_MODE:
+                PLAN["decide"].append({"path": str(d), "repo": short(repo), "name": d.name, "kind": "orphan",
+                                       "branch": "?", "unpushed": 0, "files": [], "deps": [],
+                                       "idle": int((NOW - last_write(d)) // DAY), "mb": round(du_mb(d))})
+
+
+def wt_selftest():
+    """Real git in a temp dir: pushed idle worktree removed, unpushed one kept minus its target/, busy one untouched."""
+    global PROJECTS, APPLY, NOW
+    import contextlib, io, tempfile
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(os.path.realpath(d))
+        g = lambda *a, cwd=d: subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)  # never the real repo
+        g("init", "-q", "--bare", str(d / "remote.git"))
+        repo = d / "root/repo"
+        g("clone", "-q", str(d / "remote.git"), str(repo))
+        (repo / ".gitignore").write_text("target/\ntarget-*/\n")
+        g("add", ".", cwd=repo); g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", cwd=repo)
+        g("push", "-q", "origin", "HEAD", cwd=repo)
+        wts = {}
+        (repo / ".gitignore").write_text("target/\ntarget-*/\napp/dist-electron/\napp/src-tauri/gen/\napp/.test-build*/\n")
+        (repo / "app/src-tauri").mkdir(parents=True)
+        (repo / "app/src-tauri/tauri.conf.json").write_text("{}")
+        g("add", ".", cwd=repo); g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ignore", cwd=repo)
+        g("push", "-q", "origin", "HEAD", cwd=repo)
+        for name, push in (("pushed", True), ("unpushed", False), ("busy", True), ("data", True)):
+            wt = repo / ".claude/worktrees" / name
+            g("worktree", "add", "-q", "-b", name, str(wt), cwd=repo)
+            (wt / f"{name}.txt").write_text(name)
+            g("add", ".", cwd=wt); g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", name, cwd=wt)
+            if push:
+                g("push", "-q", "origin", name, cwd=wt)
+            (wt / "target-verify/release").mkdir(parents=True)
+            (wt / "target-verify/release/bin").write_text("x")
+            wts[name] = wt
+        for sub in ("app/dist-electron", "app/src-tauri/gen/schemas", "app/.test-build-8615"):
+            (wts["pushed"] / sub).mkdir(parents=True)
+            (wts["pushed"] / sub / "x").write_text("x" * 100)
+        (wts["data"] / "results.csv").write_text("a,b\n")
+        (wts["pushed"] / "app/node_modules").symlink_to(d)
+        busy = subprocess.Popen(["sleep", "60"], cwd=wts["busy"])
+        old = (PROJECTS, APPLY, NOW)
+        PROJECTS, APPLY, NOW = d / "root", True, time.time() + 2 * DAY
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                worktrees()
+        finally:
+            PROJECTS, APPLY, NOW = old
+            busy.kill()
+        assert not wts["pushed"].exists(), "pushed idle worktree with only App build output should be removed"
+        assert (wts["data"] / "results.csv").exists(), "untracked data keeps the worktree"
+        assert (wts["unpushed"] / "unpushed.txt").exists(), "unpushed work must stay"
+        assert not (wts["unpushed"] / "target-verify").exists(), "its build output should go"
+        assert (wts["busy"] / "target-verify/release/bin").exists(), "a worktree in use is untouched"
+    print("wt-selftest ok")
+
+
+def target_selftest():
+    """Real git, real processes: a worktree idle 8h loses only its target/; mid-build, mid-test, a command
+    naming it, a fresh uncommitted edit, or idle 2h each keep it."""
+    global PROJECTS, APPLY, NOW
+    import contextlib, io, tempfile
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(os.path.realpath(d))
+        g = lambda *a, cwd=d: subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)
+        repo = d / "root/repo"
+        repo.mkdir(parents=True)
+        g("init", "-q", cwd=repo)
+        (repo / ".gitignore").write_text("target/\n")
+        g("add", ".", cwd=repo); g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", cwd=repo)
+        wts = {}
+        for name in ("idle", "building", "testing", "argv", "editing", "fresh"):
+            wt = repo / ".claude/worktrees" / name
+            g("worktree", "add", "-q", "-b", name, str(wt), cwd=repo)
+            (wt / "target/debug/deps").mkdir(parents=True)
+            (wt / "target/debug/deps/bin").write_text("x")
+            wts[name] = wt
+        for name in ("target-x", "target-data"):  # not in .gitignore: only cargo's tag makes it build output
+            (wts["idle"] / name).mkdir()
+            (wts["idle"] / name / "bin").write_text("x")
+        (wts["idle"] / "target-x/CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo.\n")
+        now = time.time()
+        future = now + 8 * 3600
+        os.utime(wts["building"] / "target/debug/deps/bin", (future, future))  # cargo just wrote it
+        (wts["editing"] / "wip.rs").write_text("x")
+        os.utime(wts["editing"] / "wip.rs", (future, future))
+        holder = open(wts["testing"] / "target/debug/deps/bin")
+        procs = [subprocess.Popen(["sleep", "60"], stdin=holder, cwd=d),  # a test binary mid-run, cwd elsewhere
+                 subprocess.Popen(["/bin/sh", "-c", "sleep 60; :", str(wts["argv"])], cwd=d)]
+        old = (PROJECTS, APPLY, NOW)
+        PROJECTS, APPLY = d / "root", True
+        try:
+            NOW = future  # everything above is 8h old, except what was stamped "now"
+            with contextlib.redirect_stdout(io.StringIO()):
+                worktrees()
+            assert not (wts["idle"] / "target").exists(), "idle 8h: target/ should go"
+            assert not (wts["idle"] / "target-x").exists(), "untracked cargo target-x/ should go"
+            assert (wts["idle"] / "target-data/bin").exists(), "target-* without cargo's tag may be data: stays"
+            for k in ("building", "testing", "argv", "editing"):
+                assert (wts[k] / "target/debug/deps/bin").exists(), f"{k}: target/ must stay"
+            assert (wts["idle"] / ".git").exists() and (wts["editing"] / "wip.rs").exists(), "only target/ is removed"
+            for p in procs:
+                p.kill()
+            NOW = now + 2 * 3600
+            (wts["fresh"] / "target/debug/deps").mkdir(parents=True, exist_ok=True)  # round 1 removed it
+            (wts["fresh"] / "target/debug/deps/bin").write_text("x")
+            os.utime(wts["fresh"] / "target/debug/deps/bin", (now, now))
+            with contextlib.redirect_stdout(io.StringIO()):
+                worktrees()
+            assert (wts["fresh"] / "target").exists(), "idle 2h: target/ must stay"
+            # low disk: the 15-min pass takes build output idle 1h, still not one a process holds open
+            global LOW_DISK_GB
+            (wts["testing"] / "target/debug/deps").mkdir(parents=True, exist_ok=True)
+            os.utime(wts["testing"] / "target/debug/deps/bin", (now, now))
+            holder2 = open(wts["testing"] / "target/debug/deps/bin")
+            hold = subprocess.Popen(["sleep", "60"], stdin=holder2, cwd=d)
+            old_low, LOW_DISK_GB = LOW_DISK_GB, 10 ** 9
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    low_disk_targets()
+            finally:
+                LOW_DISK_GB = old_low
+                hold.kill(); holder2.close()
+            assert not (wts["fresh"] / "target").exists(), "low disk, idle 2h: target/ should go"
+            assert (wts["testing"] / "target/debug/deps/bin").exists(), "low disk: open target/ must stay"
+            assert APPLY is True and IDLE_TARGET == 6 * 3600, "low_disk_targets restores its globals"
+            # keep_target_globs guard: protects matching bundle artifacts when configured, off when empty
+            kept_t = wts["idle"] / "target-keep"
+            (kept_t / "release/bundle/macos/AcmeTestApp.app").mkdir(parents=True)
+            os.utime(kept_t, (now, now))
+            NOW = future
+            assert target_blocker(wts["idle"], kept_t, now, ([], ""), keep_globs=["*/bundle/macos/*TestApp.app"]) is not None
+            assert target_blocker(wts["idle"], kept_t, now, ([], ""), keep_globs=[]) is None
+        finally:
+            PROJECTS, APPLY, NOW = old
+            for p in procs:
+                p.kill()
+            holder.close()
+    print("target-selftest ok")
+
+
+def orphan_worktrees(repo, known):
+    """Worktree folders whose .git file points at a deleted admin dir: `git worktree list` no longer
+    shows them, but they may still hold uncommitted work. Reported only, never deleted."""
+    for parent in (repo / ".claude/worktrees", repo / ".worktrees", repo.parent / "worktrees" / repo.name):
+        for d in sorted(parent.iterdir()) if parent.is_dir() else []:
+            g = d / ".git"
+            if d in known or not g.is_file():
+                continue
+            gitdir = g.read_text(errors="ignore").removeprefix("gitdir:").strip()
+            if gitdir and not Path(gitdir).exists():
+                yield d
+
+
+def remove_worktree(repo, wt, force=False):
+    """force only when the caller checked that every untracked entry is build output."""
+    r = subprocess.run(["git", "-C", str(repo), "worktree", "remove", *(["--force"] if force else []), str(wt)],
+                       capture_output=True, text=True)
+    _, listed = sh("git", "-C", str(repo), "worktree", "list", "--porcelain")
+    if r.returncode and f"worktree {wt}\n" in listed + "\n":
+        raise RuntimeError(r.stderr.strip())  # git refused: leave it alone
+    for _ in range(3):  # git deregistered it but rmdir raced ("Directory not empty"); finish the job
+        if not wt.exists():
+            return
+        shutil.rmtree(wt, ignore_errors=True)
+
+
+# ---------- caches ----------
+def prune(tool, args):
+    # ponytail: uv waits forever while any `uvx` (e.g. an MCP server) holds the cache;
+    # give up after 30s and retry next night instead of burning 5 minutes and logging an error.
+    try:
+        subprocess.run([tool, *args], check=False, timeout=30 if tool == "uv" else 300)
+    except subprocess.TimeoutExpired:
+        if tool != "uv":
+            raise
+        print("     skipped: uv cache is in use by running uv processes (MCP servers); next run retries")
+
+
+def caches():
+    print("\n== Caches")
+    free_gb = shutil.disk_usage(str(HOME)).free / 1e9
+    print(f"free disk: {free_gb:.0f}G")
+    for tool, args in (("pnpm", ["store", "prune"]), ("uv", ["cache", "prune"])):
+        if shutil.which(tool):
+            act(f"{tool} {' '.join(args)}", lambda t=tool, a=args: prune(t, a), "cache_prune", tool=tool)
+    if free_gb < 50:
+        if shutil.which("npm"):
+            act("npm cache clean --force", lambda: subprocess.run(["npm", "cache", "clean", "--force"], timeout=300),
+                "low_disk_cache", tool="npm")
+        bun = HOME / ".bun/install/cache"
+        if bun.exists():
+            act(f"delete {bun}", lambda: shutil.rmtree(bun), "low_disk_cache", tool="bun")
+    for root, dirs, _ in os.walk(PROJECTS):
+        if ".next" in dirs:
+            p = Path(root, ".next")
+            if NOW - p.stat().st_mtime > 14 * DAY:
+                act(f"delete {p} (untouched 14d+)", lambda q=p: shutil.rmtree(q),
+                    "next_cache", path=short(p))
+        dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", ".next")]
+
+
+# ---------- research / scratch data (report only, never deleted) ----------
+def last_write(p):
+    """Newest file mtime under p. Folder mtimes lie (any scan or tool can bump them)."""
+    newest = 0
+    for root, _, files in os.walk(p):
+        for f in files:
+            try:
+                newest = max(newest, os.lstat(os.path.join(root, f)).st_mtime)
+            except OSError:
+                pass
+    return newest
+
+
+def describe(p, label):
+    idle = max(0, int((NOW - last_write(p)) // DAY))
+    _, users = sh("lsof", "+D", str(p))
+    busy = "IN USE now, do not delete" if users else f"last write {idle}d ago"
+    return f"{du_mb(p) / 1024:5.1f}G  {p}  [{busy}]  {label}"
+
+
+def job_label(j):
+    import json
+    try:
+        st = json.loads((j / "state.json").read_text())
+        return f"job \"{st.get('name', '?')}\" cwd={st.get('cwd', '?')}"
+    except (OSError, ValueError):
+        return "job (no state.json)"
+
+
+MUT_NAME = re.compile(r"(^|[-_.])mut(ant)?s?([-_.]|$)", re.I)
+
+
+def mutation_copies():
+    """Throwaway mutation-test copies (delete once the run is done, no need to ask).
+    Done = no file written for 6 h and no process holding it open."""
+    roots = [j / "tmp" for j in JOBS.glob("*/")] + list(repos())
+    for root in roots:
+        for d in root.iterdir() if root.is_dir() else []:
+            if d.is_symlink() or not d.is_dir() or not MUT_NAME.search(d.name):
+                continue
+            if NOW - last_write(d) < 6 * 3600 or sh("lsof", "+D", str(d))[1]:
+                continue
+            size = du_mb(d) / 1024
+            if APPLY:
+                shutil.rmtree(d, ignore_errors=True)
+            print(f"{'deleted' if APPLY else 'would delete'} mutation copy {size:.1f}G  {d}")
+
+
+def mut_selftest():
+    for n in ["mut-r7", "r17-mut", ".mut", "attest_mut", "acme-b6-mutants-iwr", "engine-g2-mutants", "MUT"]:
+        assert MUT_NAME.search(n), n
+    for n in ["mutable", "commute", "mutex-bench", "target", "muted"]:
+        assert not MUT_NAME.search(n), n
+    print("mut-selftest ok")
+
+
+def research():
+    mutation_copies()
+    print("\n== Research / scratch data (report only, never deleted)")
+    for j in sorted(JOBS.glob("*/")):
+        tmp = j / "tmp"
+        if tmp.exists() and du_mb(tmp) > 1024:
+            remind.append(describe(tmp, job_label(j)))
+    for repo in repos():
+        _, wl = sh("git", "-C", str(repo), "worktree", "list", "--porcelain")
+        wts = [Path(l[9:]) for l in wl.splitlines() if l.startswith("worktree ")][1:]
+        for rel in non_build_untracked(repo):
+            if under(repo / rel, wts):
+                continue  # a linked worktree inside the repo folder: worktrees() handles it, not research data
+            if du_mb(repo / rel) > 200:
+                remind.append(describe(repo / rel, "untracked in repo " + repo.name))
+    cache = HOME / ".cache"
+    for d in cache.iterdir() if cache.exists() else []:
+        if d.is_dir() and d.name not in TOOL_CACHES and du_mb(d) > 1024:
+            remind.append(describe(d, "~/.cache data dir"))
+    # Optional backup_dir check: report backup dirs/files older than 30 days.
+    if BACKUP_DIR:
+        vb = BACKUP_DIR
+        try:
+            backups = sorted(vb.iterdir()) if vb.exists() else []
+        except PermissionError:  # launchd's python may lack macOS ~/Documents access (TCC)
+            backups = []
+            print(f"skipped {vb}: this python lacks macOS Documents access; grant it Full Disk Access to check backups")
+        for d in backups:
+            if d.name in BACKUP_PER_FILE_DIRS:  # flat and always growing: judge per file
+                old = old_backups(d)
+                if old:
+                    remind.append(f"{sum(f.stat().st_size for f in old) / 1e9:5.1f}G  {d}  [{len(old)} files >30d]  {d.name} backups")
+            elif d.is_dir() and NOW - last_write(d) > 30 * DAY:
+                remind.append(describe(d, "backups >30d"))
+    remind.sort(reverse=True, key=lambda l: float(l.split("G")[0]))
+    print("\n".join(remind) or "nothing over threshold")
+
+
+def backup_age(f):
+    """Seconds since a backup file was created. A copy may keep the source file's mtime,
+    so trust a name.YYYYMMDD-HHMMSS.bak timestamp when present and fall back to mtime."""
+    m = re.search(r"\.(\d{8}-\d{6})\.bak$", f.name)
+    try:
+        t = time.mktime(time.strptime(m[1], "%Y%m%d-%H%M%S")) if m else f.stat().st_mtime
+    except ValueError:
+        t = f.stat().st_mtime
+    return NOW - t
+
+
+def old_backups(d):
+    return [f for f in d.iterdir() if f.is_file() and backup_age(f) > 30 * DAY]
+
+
+def live_research():
+    """Re-measure the nightly reminder list so the panel and SessionStart hook never show stale sizes.
+    Drops paths that are gone or shrank under 200MB, and rewrites the reminder file to match."""
+    try:
+        head, *lines = REMINDER.read_text().splitlines()
+    except (OSError, ValueError):
+        return []
+    keep = []
+    for l in lines:
+        m = re.match(r"\s*([\d.]+)G  (.+?)  (\[.*)$", l)
+        if not m or not Path(m[2]).exists():
+            continue
+        if (Path(m[2]) / ".git").is_file():  # a linked worktree (old lists had them): worktrees() handles it
+            continue
+        if "files >30d]" in m[3]:  # sized by old files only, not the whole folder
+            if old_backups(Path(m[2])):
+                keep.append(l)
+            continue
+        mb = du_mb(m[2])
+        if mb >= 200:
+            keep.append(f"{mb / 1024:5.1f}G  {m[2]}  {m[3]}")
+    if keep != lines:
+        if keep:
+            total = sum(float(l.split("G")[0]) for l in keep)
+            REMINDER.write_text(head.split(":")[0] + f": {len(keep)} research/scratch items, {total:.0f}G total, "
+                                "waiting for the user to decide (never auto-deleted):\n" + "\n".join(keep) + "\n")
+        else:
+            REMINDER.unlink(missing_ok=True)
+    return keep
+
+
+IGNORE = HOME / ".claude/devclean-ignore.txt"  # one path per line: research items the user chose to keep quiet
+
+
+def notify():
+    try:
+        quiet = {l.strip().rstrip("/") for l in IGNORE.read_text().splitlines() if l.strip() and not l.startswith("#")}
+    except OSError:
+        quiet = set()
+    remind[:] = [r for r in remind if not any(f"  {q}  " in r or r.split("  ")[1:2] == [q] for q in quiet)]
+    if not remind:
+        REMINDER.unlink(missing_ok=True)
+        return
+    total = sum(float(l.split("G")[0]) for l in remind)
+    REMINDER.write_text(time.strftime("%F") + f": {len(remind)} research/scratch items, {total:.0f}G total, "
+                        "waiting for the user to decide (never auto-deleted):\n" + "\n".join(remind) + "\n")
+    subprocess.run(["osascript", "-e", f'display notification "{len(remind)} 項調研暫存共 {total:.0f}G 等你決定，'
+                    f'詳見 ~/.claude/devclean-reminder.txt" with title "devclean"'])
+
+
+# ---------- memory watch (report only, never kills) ----------
+MEMFILE = HOME / ".claude/devclean-memory.txt"
+MEMSTAMP = HOME / ".claude/.devclean-mem-notified"
+SWAP_LIMIT_MB = 8 * 1024
+CMUX_CACHE = HOME / ".cache/devclean-cmux.json"
+MEMJSON = HOME / ".claude/devclean-memory.json"
+
+
+def cmux_surfaces():
+    """surface uuid -> (group, workspace title, tab title). Empty if cmux is not running."""
+    import json
+    cmux = shutil.which("cmux") or "/Applications/cmux.app/Contents/Resources/bin/cmux"
+    try:
+        tree = json.loads(sh(cmux, "--json", "--id-format", "both", "tree", "--all")[1])
+        groups = json.loads(sh(cmux, "workspace-group", "list", "--json")[1]).get("groups", [])
+    except (ValueError, OSError):
+        # cmux socket is cmuxOnly: launchd cannot connect, so fall back to the last snapshot
+        # taken from inside cmux (SessionStart hook runs `devclean --cmux-snapshot`).
+        # Not when cmux is closed: the snapshot then lists tabs that no longer exist, and sessions
+        # started in cmux days ago were shown as "cmux" while the user used only Orca.
+        if sh("pgrep", "-f", "^/Applications/cmux.app/Contents/MacOS/")[0] != 0:
+            return {}
+        try:
+            return {k: tuple(v) for k, v in json.loads(CMUX_CACHE.read_text()).items()}
+        except (OSError, ValueError):
+            return {}
+    gname = {w: g["name"] for g in groups for w in g.get("member_workspace_refs", [])}
+    out = {}
+    for w in tree.get("windows", []):
+        for ws in w["workspaces"]:
+            for p in ws["panes"]:
+                for sf in p["surfaces"]:
+                    out[sf["id"]] = (gname.get(ws["ref"], "-"), ws.get("title") or "?", sf.get("title") or "?",
+                                     ws["ref"], ws["id"])
+    CMUX_CACHE.write_text(json.dumps(out, ensure_ascii=False))
+    return out
+
+
+ORCA_BIN = "/Applications/Orca.app/Contents/Resources/bin/orca"
+ORCA_CACHE = HOME / ".cache/devclean-orca.json"
+
+
+def orca_json(*args):
+    """Bounded, read-only CLI access; launchd has no reliable PATH."""
+    import json
+    try:
+        r = subprocess.run([ORCA_BIN, *args, "--json"], capture_output=True, text=True, timeout=10)
+        d = json.loads(r.stdout)
+        return d.get("result", {}) if r.returncode == 0 and d.get("ok") else {}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+
+
+def prefer_orca():
+    if os.environ.get("ORCA_TERMINAL_HANDLE"):
+        return True
+    if any(os.environ.get(k) for k in ("CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", "CMUX_SOCKET_PATH")):
+        return False
+    return bool(orca_json("status").get("runtime", {}).get("reachable"))
+
+
+def orca_terminals():
+    """Handle -> terminal metadata with folder displayName and visual tab title.
+    A snapshot is for labels only; a cached terminal never proves a session is live."""
+    import json
+    data = orca_json("terminal", "list", "--include-visual-layouts")
+    if "terminals" not in data:
+        try:
+            return {h: dict(t, connected=False) for h, t in json.loads(ORCA_CACHE.read_text()).items()}
+        except (OSError, ValueError, TypeError):
+            return {}
+    repos = orca_json("repo", "list").get("repos", [])
+    names = {r["id"]: r.get("displayName") for r in repos}
+    out = {t["handle"]: dict(t, folder=names.get(t.get("worktreeId", "").split("::")[0])
+                            or Path(t.get("worktreePath") or "/").name,
+                            tabTitle=t.get("title") or "?") for t in data["terminals"]}
+
+    def walk(node, title=None):
+        if isinstance(node, list):
+            for v in node:
+                walk(v, title)
+        elif isinstance(node, dict):
+            if "panes" in node and "tabId" in node:
+                title = node.get("title") or title
+            if node.get("handle") in out:
+                out[node["handle"]]["tabTitle"] = title or node.get("title") or "?"
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    walk(v, title)
+    walk(data.get("visualLayouts", []))
+    try:
+        ORCA_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        ORCA_CACHE.write_text(json.dumps(out, ensure_ascii=False))
+    except OSError:
+        pass
+    return out
+
+
+def claude_processes(terminals, rows=None, env=None, registry=None):
+    """Only actual Claude executables qualify, never shell commands or terminal previews.
+    Resolve ownership by inherited handle, ancestor handle, or an unambiguous tty.
+    Registry ids take precedence over argv after an in-session /resume."""
+    import json
+    if rows is None:
+        rows = sh("ps", "-axo", "pid=,ppid=,tty=,command=")[1].splitlines()
+    if env is None:
+        env = sh("ps", "-E", "-axo", "pid=,command=")[1].splitlines()
+    if registry is None:
+        registry = []
+        for f in (HOME / ".claude/sessions").glob("*.json"):
+            try:
+                registry.append(json.loads(f.read_text()))
+            except (OSError, ValueError):
+                pass
+    reg = {int(e["pid"]): e for e in registry if e.get("pid")}
+    procs = {}
+    for l in rows:
+        a = l.split(None, 3)
+        if len(a) == 4 and a[0].isdigit() and a[1].isdigit():
+            procs[int(a[0])] = (int(a[1]), a[2], a[3])
+    handles = {}
+    for l in env:
+        a = l.split(None, 1)
+        h = re.search(r"\bORCA_TERMINAL_HANDLE=(term_[\w-]+)", l)
+        if a and a[0].isdigit() and h and h[1] in terminals:
+            t = terminals[h[1]]
+            if t.get("connected") and not t.get("orphaned"):
+                handles[int(a[0])] = h[1]
+    ttys = {}
+    for pid, h in handles.items():
+        tty = procs.get(pid, (0, "??", ""))[1]
+        if tty not in ("??", "?", "-"):
+            ttys.setdefault(tty, set()).add(h)
+    out = {}
+    for pid, (parent, tty, cmd) in procs.items():
+        if not is_claude_cmd(cmd):
+            continue
+        e = reg.get(pid, {})
+        attach = re.search(r"(?:^|\s)attach ([0-9a-f]{8})\b", cmd)
+        if e.get("kind") == "bg" and not attach:
+            continue  # a daemon's inherited pane is not the pane displaying it
+        sid = attach[1] if attach else e.get("sessionId")
+        if not sid:
+            m = re.search(r"--(?:resume|session-id)[ =](?:\S*/)?([0-9a-f-]{36})(?:\.jsonl)?(?=\s|$)", cmd)
+            sid = m[1] if m else None
+        if not sid:
+            continue
+        h, ancestor, seen = None, pid, set()
+        while ancestor in procs and ancestor not in seen:
+            seen.add(ancestor)
+            if ancestor in handles:
+                h = handles[ancestor]
+                break
+            ancestor = procs[ancestor][0]
+        if not h and len(ttys.get(tty, set())) == 1:
+            h = next(iter(ttys[tty]))
+        out[pid] = {"sid": sid, "handle": h}
+    return out
+
+
+def orca_label(t):
+    return f"Orca folder={t['folder']} tab={t['tabTitle']}"
+
+
+def job_info(jid):
+    import json
+    try:
+        st = json.loads((JOBS / jid / "state.json").read_text())
+        return st.get("name") or "?", live_state(jid, st) or "?", st.get("cwd") or ""
+    except (OSError, ValueError):
+        return "?", "?", ""
+
+
+def live_state(jid, st):
+    """A job's state, except "blocked" turns "working" once you replied. The job keeps "blocked" for
+    minutes after the reply (seen 2026-11-13: replied 20:45:17, still blocked at 20:47:44). Your reply
+    lands in the transcript, so a transcript written more than 10 s after the current blocked run began
+    (timeline.jsonl) means it is working again. A job stopped by the usage limit is also "blocked"
+    ("You've hit your 5-hour limit · resets 6:30am"); that one is "limited": it waits for the reset,
+    not for you. Shared by the panel and the cmux sidebar marks."""
+    state = st.get("state")
+    if state == "blocked":
+        since = blocked_since(JOBS / jid / "timeline.jsonl")
+        try:
+            if since and os.path.getmtime(st.get("linkScanPath") or "") > since + 10:
+                return "working"
+        except OSError:
+            pass
+        if re.search(r"hit your .*limit", blocked_detail(JOBS / jid / "timeline.jsonl") or st.get("detail") or "", re.I):
+            return "limited"
+    return state
+
+
+def has_transcript(sid):
+    return next(HOME.glob(f".claude/projects/*/{sid}.jsonl"), None) is not None
+
+
+def tab_title(surface):
+    """Name the user gave the cmux tab `surface` by hand, else None. Workspace titles can't tell
+    hand-set from auto-set (launcher and watcher name them too, all marked "user"); tab titles can:
+    they are empty, a pinned "[1000120142] Claude Code" placeholder, or the user's rename."""
+    import json
+    if not surface:
+        return None
+    if surface.startswith("term_"):
+        t = orca_terminals().get(surface)
+        return t.get("tabTitle") if t else None
+    try:
+        d = json.loads(CMUX_SESSION.read_text())
+    except (OSError, ValueError):
+        return None
+    for w in d.get("windows", []):
+        for ws in w.get("tabManager", {}).get("workspaces", []):
+            for p in ws.get("panels", []):
+                if p.get("id") == surface:
+                    t = (p.get("customTitle") or "").strip()
+                    return None if not t or re.fullmatch(r"[^\w\[]*(\[\d+\] )?Claude Code", t) else t
+    return None
+
+
+TITLE_CACHE = HOME / ".cache/devclean-titles.json"
+TITLE_RE = re.compile(rb'"(?:customTitle|aiTitle)":"((?:[^"\\]|\\.)*)"')
+
+
+def transcript_title(f, cache_file=None):
+    """Last /rename or auto title in transcript f. Transcripts are append-only and can reach 1 GB+;
+    grepping each one whole every 15 min reads GBs under swap and stalls --mem for 15+ min.
+    So remember (offset, title) per file and read only the bytes added since; a file that shrank is re-read."""
+    import json
+    cache_file = cache_file or TITLE_CACHE
+    try:
+        cache = json.loads(Path(cache_file).read_text())
+    except (OSError, ValueError):
+        cache = {}
+    off, title = cache.get(str(f), (0, None))
+    try:
+        size = f.stat().st_size
+        if size < off:
+            off, title = 0, None
+        with open(f, "rb") as fh:
+            fh.seek(off)
+            while chunk := fh.read(64 << 20):
+                # stop at the last newline: a line cut by the chunk edge, or still being written, is read next time
+                cut = chunk.rfind(b"\n") + 1
+                if not cut:
+                    if len(chunk) < 64 << 20:
+                        break
+                    cut = len(chunk)  # ponytail: a single 64 MB line is skipped whole
+                hits = TITLE_RE.findall(chunk[:cut])
+                if hits:
+                    title = json.loads(b'"' + hits[-1] + b'"')
+                off += cut
+                fh.seek(off)
+    except (OSError, ValueError):
+        return title
+    cache[str(f)] = (off, title)
+    try:
+        Path(cache_file).write_text(json.dumps(cache, ensure_ascii=False))
+    except OSError:
+        pass
+    return title
+
+
+def transcript_title_selftest():
+    import tempfile
+    d = Path(tempfile.mkdtemp())
+    f, c = d / "s.jsonl", d / "c.json"
+    f.write_text('{"type":"user"}\n{"type":"ai-title","aiTitle":"first"}\n')
+    assert transcript_title(f, c) == "first"
+    with open(f, "a") as fh:
+        fh.write('{"type":"custom-title","customTitle":"Dev\\"clean"}\n{"type":"user"}\n')
+    assert transcript_title(f, c) == 'Dev"clean', transcript_title(f, c)
+    import json
+    c.write_text(json.dumps({str(f): [f.stat().st_size, "cached"]}))
+    assert transcript_title(f, c) == "cached", "must resume from the cached offset, not re-read the file"
+    c.write_text(json.dumps({str(f): [f.stat().st_size, 'Dev"clean']}))
+    with open(f, "a") as fh:
+        fh.write('{"type":"user","text":"no title here"}\n')
+    assert transcript_title(f, c) == 'Dev"clean', "title kept when new bytes hold none"
+    with open(f, "a") as fh:
+        fh.write('{"type":"custom-title","customTitle":"half')  # line still being written
+    assert transcript_title(f, c) == 'Dev"clean'
+    with open(f, "a") as fh:
+        fh.write('-done"}\n')
+    assert transcript_title(f, c) == "half-done", "a line finished later must still be read"
+    f.write_text('{"type":"ai-title","aiTitle":"new"}\n')  # rewritten, shorter: re-read from 0
+    assert transcript_title(f, c) == "new"
+    print("title-selftest ok")
+
+
+def session_title(sid, surface=None):
+    """Title for session `sid`: its cmux tab's hand-set name (renaming a tab in cmux never reaches the
+    transcript), else the last /rename or auto title in its transcript."""
+    t = tab_title(single_pane(sid)[1] if surface is None else surface)
+    if t:
+        return t
+    f = next(HOME.glob(f".claude/projects/*/{sid}.jsonl"), None)
+    t = transcript_title(f) if f else None
+    # A garbled auto title (seen 2026-11-12: thousands of chars of mixed scripts) is useless as a name;
+    # callers then fall back to the workspace title.
+    return t if t and len(t) <= 80 else None
+
+
+def find_tab(surf, name):
+    """(surface id, cache tuple) of the cmux tab showing session `name`, else (None, None).
+    cmux can pin a tab title to a placeholder ("[1000010021] Claude Code"); then the workspace
+    title is the only record of the session (same rule as agents-restore)."""
+    n = name.lower()
+    if not n or n == "?":
+        return None, None
+    hits = [(sid, v) for sid, v in surf.items() if len(v) > 4 and n in v[2].lower()]
+    hits = hits or [(sid, v) for sid, v in surf.items() if len(v) > 4 and v[1].strip().lower() == n
+                    and re.fullmatch(r"[^\w\[]*(\[\d+\] )?Claude Code", v[2].strip())]
+    return hits[0] if hits else (None, None)
+
+
+DEV_RE = re.compile(r"next-server|next dev|\bvite\b|webpack|turbopack|nuxt|astro dev|remix dev")
+# Test-runner workers whose runner died (parent is launchd): nobody reads their results, yet they keep
+# running. Seen 2026-11-08: two orphaned vitest forks grew to 9.7G + 8.7G in 9 minutes.
+TEST_RE = re.compile(r"vitest|\bjest\b|\bmocha\b|playwright|node --test|\bava\b")
+ORPHAN_MB = 300
+DEV_HOT_MB = 4096  # a dev server above this is flagged in the menu with a manual restart
+# Next 16's Turbopack filesystem cache (.next/dev) is mmapped by next-server; once it grows past several GB the
+# server's footprint follows (seen: 17G cache -> 12G footprint). Its size is the early warning.
+DEV_CACHE_MB = 5120
+
+
+def dir_mb(p):
+    _, out = sh("du", "-sk", str(p))
+    return int(out.split()[0]) // 1024 if out.strip() else 0
+
+
+def pid_cwd(pid):
+    _, cw = sh("lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn")
+    return next((x[1:] for x in cw.splitlines() if x.startswith("n")), "")
+
+
+def dev_restart_method(pid):
+    """How to restart dev server `pid` without knowing the env it was started with, or None.
+    PM2 app: `pm2 restart` (PM2 kept the env). Next.js: touch next.config.*; `next dev` then
+    restarts its next-server child on the same port and env (exit code 77). Killing the child
+    does NOT work: next dev ignores a signalled child and the port stays dead."""
+    anc = ancestors(pid)
+    app = next((a for a in pm2_apps() if a.get("pid") in anc), None)
+    if app:
+        return ("pm2", str(app["pm_id"]), f"pm2 restart {app['name']}")
+    _, cmd = sh("ps", "-o", "command=", "-p", str(pid))
+    _, pcmd = sh("ps", "-o", "command=", "-p", str(anc[1])) if len(anc) > 1 else (0, "")
+    if cmd.startswith("next-server") and "next dev" in pcmd:
+        cfg = sorted(Path(pid_cwd(pid)).glob("next.config.*"))
+        if cfg:
+            return ("next", str(cfg[0]), f"清掉 .next/dev 快取，再 touch {cfg[0].name} 讓 next dev 重開")
+    return None
+
+
+def dev_owner(pid, jobs_by_pid):
+    """Claude session (or PM2 app) that started dev server `pid`, by walking up its parents."""
+    for a in ancestors(pid)[1:]:
+        if a in jobs_by_pid:
+            return job_info(jobs_by_pid[a])[0]
+    app = next((x for x in pm2_apps() if x.get("pid") in ancestors(pid)), None)
+    return f"PM2 {app['name']}" if app else None
+
+
+def app_of(path):
+    """Group key for a process: the outermost .app bundle in its executable path (Chrome's helpers live in
+    nested .app bundles inside Google Chrome.app), else the executable name."""
+    m = re.search(r"/([^/]+)\.app/", path)
+    return m[1] if m else path.rsplit("/", 1)[-1]
+
+
+def app_totals(mem):
+    """[(app, MB, process count)] by total memory, like Force Quit / Activity Monitor show per app."""
+    tot = {}
+    for l in sh("ps", "-axo", "pid=,comm=")[1].splitlines():
+        pid, _, path = l.strip().partition(" ")
+        if pid.isdigit() and int(pid) in mem:
+            mb, n = tot.get(app_of(path), (0, 0))
+            tot[app_of(path)] = (mb + mem[int(pid)], n + 1)
+    return sorted(((a, mb, n) for a, (mb, n) in tot.items()), key=lambda x: -x[1])
+
+
+MEM_OWNER_MB = 1500   # a process a session started, this heavy, is worth asking that session about
+MEM_APP_MB = 4096     # one of the user's own apps (Chrome, ChatGPT...) above this is their call
+MEM_MCP_COPIES = 10   # an MCP server with this many copies runs once per session
+MEM_SESSIONS = 8      # Claude session budget for a 16 GB Mac
+
+
+def mem_advice(rows, apps, owner_of, is_app=None):
+    """What to do about each heavy item, from the swap episodes of 2026-12-08..12. Advice only: the 15-min job
+    still kills nothing beyond the orphan sweeps. rows: mem_watch rows; apps: app_totals(); owner_of(pid):
+    name of the Claude session that started pid, or None."""
+    if is_app is None:  # case-sensitive: the CLI's "claude" must not match /Applications/Claude.app
+        bundles = set(os.listdir("/Applications"))
+        is_app = lambda a: f"{a}.app" in bundles
+    out = []
+    for a, mb, n in apps:
+        if n >= MEM_MCP_COPIES and ("mcp" in a.lower() or "--stdio" in a):
+            out.append(f"MCP「{a}」每個 session 各跑一份：{n} 個共 {mb / 1024:.1f}G。一次性修法：只在需要的專案啟用它")
+    for mb, pid, _, label, info in rows:
+        if mb >= MEM_OWNER_MB and not info.get("job") and (who := owner_of(pid)):
+            out.append(f"問 session「{who}」：它開的 pid {pid}（{label.split()[0]}）用了 {mb / 1024:.1f}G，請它停掉或限制記憶體")
+    # ponytail: "own app" = has a bundle in /Applications; runtimes (node, python) go through owner_of instead
+    for a, mb, n in apps:
+        if mb >= MEM_APP_MB and is_app(a):
+            out.append(f"{a} 用了 {mb / 1024:.1f}G（{n} 個程序）：你決定要不要關分頁或重開它")
+    sessions = sum(1 for r in rows if r[4].get("job"))
+    if sessions > MEM_SESSIONS:
+        out.append(f"Claude session {sessions} 個，超過預算 {MEM_SESSIONS}：Orca 閒置 30 分鐘會自動休眠；要暫停哪些，叫我先列名單")
+    return out
+
+
+def mem_advice_selftest():
+    rows = [(4000, 10, "1:00", "python3  ~/Projects/discover", {}),
+            (900, 11, "1:00", "node", {}),
+            (600, 20, "1:00", "Claude session x", {"job": "x", "pid": 20, "name": "Discover"})]
+    apps = [("Google Chrome", 6900, 53), ("chrome-devtools-mcp", 3781, 40), ("node", 5000, 67), ("Orca", 3300, 17)]
+    got = mem_advice(rows, apps, {10: "Discover", 11: "Discover"}.get, is_app=lambda a: a in {"Google Chrome", "Orca"})
+    assert any("chrome-devtools-mcp" in x and "40 個" in x for x in got), got
+    assert any("Discover" in x and "pid 10" in x for x in got), got
+    assert not any("pid 11" in x for x in got), "below MEM_OWNER_MB must stay quiet"
+    assert any(x.startswith("Google Chrome") for x in got) and not any(x.startswith(("node", "Orca")) for x in got), got
+    assert not any("超過預算" in x for x in got), got
+    many = rows + [(500, 30 + i, "1:00", "s", {"job": str(i)}) for i in range(8)]
+    assert any("超過預算" in x for x in mem_advice(many, [], lambda p: None, is_app=lambda a: False))
+    if "Claude.app" in os.listdir("/Applications"):
+        assert not any(x.startswith("claude ") for x in mem_advice([], [("claude", 5000, 21)], lambda p: None))
+    print("mem-advice-selftest ok")
+
+
+BURST_WT = 3         # worktrees that compiled Rust within the hour; the 2026-12-13 09:49 freeze had 8 in 22 min
+BURST_DISK_GB = 15   # disk free lost within the hour; that morning lost 37G and swap had no room to grow
+DISK_HIST = HOME / ".cache/devclean-disk.json"
+BURSTSTAMP = HOME / ".cache/devclean-burst.stamp"
+
+
+def rust_builds(since):
+    """Linked worktrees whose Rust target dir was written after `since`. Uses mtimes, not running cargo:
+    a 15-min sample misses builds that take 3 minutes each, back to back."""
+    out = []
+    for repo in repos():
+        _, wl = sh("git", "-C", str(repo), "worktree", "list", "--porcelain")
+        for b in [b for b in wl.split("\n\n") if b][1:]:
+            wt = Path(b.splitlines()[0].split(" ", 1)[1])
+            for t in (wt / "target", *wt.glob("*/target"), *wt.glob("*/*/target")):
+                if any((t / d).exists() and (t / d).stat().st_mtime > since for d in ("debug", "debug/deps", "release")):
+                    out.append(str(wt))
+                    break
+    return out
+
+
+def build_burst(builds, hist, free_gb, now):
+    """builds: {worktree: owning session name or None}; hist: [(ts, free_gb)] from earlier runs.
+    Returns (advice lines, hist to save)."""
+    hist = [(t, f) for t, f in hist if now - t <= 3600] + [(now, free_gb)]
+    out = []
+    if len(builds) >= BURST_WT:
+        who = sorted({w for w in builds.values() if w})
+        names = "、".join(Path(w).name for w in sorted(builds)[:6]) + ("…" if len(builds) > 6 else "")
+        out.append(f"一小時內 {len(builds)} 個 worktree 各自編 Rust（{names}）"
+                   + (f"，問 session「{'」「'.join(who)}」" if who else "")
+                   + "：請它一次只編一個，或共用 CARGO_TARGET_DIR，否則 swap 會爆、Orca 會被凍結")
+    drop = max(f for _, f in hist) - free_gb
+    if drop >= BURST_DISK_GB:
+        out.append(f"磁碟一小時內少了 {drop:.0f}G，剩 {free_gb:.0f}G：swap 沒空間長大會凍結 Orca；先找最近的編譯輸出和測試副本")
+    return out, hist
+
+
+TREND = HOME / ".cache/devclean-trend.tsv"  # one row per hour, 90 days: ~2200 rows, under 100KB
+
+
+def trend_add(lines, hour, disk_gb, swap_gb, keep_hours=90 * 24):
+    """Fold one --mem sample into hourly rows "YYYY-MM-DDTHH disk_min swap_max" (lowest disk, highest swap)."""
+    if lines and lines[-1].split()[0] == hour:
+        _, d, s = lines[-1].split()
+        lines = lines[:-1] + [f"{hour} {min(float(d), disk_gb):.1f} {max(float(s), swap_gb):.1f}"]
+    else:
+        lines = lines + [f"{hour} {disk_gb:.1f} {swap_gb:.1f}"]
+    return lines[-keep_hours:]
+
+
+def trend_report(lines):
+    """Per day: lowest free disk, highest free disk, highest swap."""
+    days = {}
+    for l in lines:
+        h, d, s = l.split()
+        lo, hi, sw = days.get(h[:10], (1e9, 0, 0))
+        days[h[:10]] = (min(lo, float(d)), max(hi, float(d)), max(sw, float(s)))
+    return [f"{day}  disk {lo:.0f}-{hi:.0f}G free  swap max {sw:.1f}G" for day, (lo, hi, sw) in sorted(days.items())]
+
+
+def build_burst_selftest():
+    now = 10_000
+    got, h = build_burst({"/r/.wt-a": "acme-app", "/r/.wt-b": "acme-app", "/r/.wt-c": None}, [], 60, now)
+    assert len(got) == 1 and "3 個 worktree" in got[0] and "acme-app" in got[0], got
+    assert not build_burst({"/r/.wt-a": "x", "/r/.wt-b": "x"}, [], 60, now)[0], "2 worktrees stay quiet"
+    got, _ = build_burst({}, [(now - 1800, 60), (now - 900, 50)], 44, now)
+    assert len(got) == 1 and "16G" in got[0], got
+    assert not build_burst({}, [(now - 1800, 55)], 44, now)[0], "11G drop stays quiet"
+    assert build_burst({}, [(now - 1800, 50), (now - 900, 62)], 46, now)[0], "the peak, not the oldest sample, counts"
+    got, h = build_burst({}, [(now - 4000, 90), (now - 600, 50)], 44, now)
+    assert not got and h == [(now - 600, 50), (now, 44)], "samples older than an hour are dropped"
+    lsof = "p1\nn/wt/a\np2\nn/wt/b\nn/wt/c\np3\nn/wt/d\n"
+    assert open_paths(lsof, {"2"}) == ["/wt/a", "/wt/d"], "a skipped pid's paths drop, the rest stay"
+    assert is_build_path("app/.tsbuildinfo") and not is_build_path("app/notes.md"), "tsc cache is build output"
+    assert is_qa_scratch(".handson/a.png") and is_qa_scratch("app/.handson-x.png") and is_qa_scratch("shots")
+    assert not is_qa_scratch("design/screens/x.png") and not is_qa_scratch("notes/shots.md")
+    t = trend_add([], "2026-12-15T08", 50, 7)
+    t = trend_add(t, "2026-12-15T08", 46, 9.2)
+    t = trend_add(t, "2026-12-15T08", 48, 8)
+    assert t == ["2026-12-15T08 46.0 9.2"], "same hour keeps lowest disk, highest swap"
+    t = trend_add(t, "2026-12-15T09", 60, 5)
+    assert len(t) == 2 and trend_add(t, "2026-12-15T10", 1, 1, keep_hours=2)[0].startswith("2026-12-15T09")
+    assert trend_report(t) == ["2026-12-15  disk 46-60G free  swap max 9.2G"], trend_report(t)
+    for c in ["-/bin/zsh -l", "/bin/sh -c read -r _", "git fsmonitor--daemon run", "bash"]:
+        assert is_watcher_or_shell([c]), c
+    for c in ["cargo test --test all", "/r/target/debug/deps/all-1a2b", "zshtool x", "python3 sh.py"]:
+        assert not is_watcher_or_shell([c]), c
+    assert not is_watcher_or_shell([])
+    print("build-burst-selftest ok")
+
+
+def low_disk_targets():
+    """From `--mem` (every 15 min): below LOW_DISK_GB free, remove linked worktrees' build output idle
+    LOW_DISK_IDLE, with every target_blocker guard. Main checkouts and locked worktrees are never touched."""
+    global APPLY, IDLE_TARGET
+    if shutil.disk_usage(str(HOME)).free / 1e9 >= LOW_DISK_GB:
+        return
+    old, APPLY, IDLE_TARGET = (APPLY, IDLE_TARGET), True, LOW_DISK_IDLE
+    try:
+        print(f"low disk: build output idle {LOW_DISK_IDLE // 3600}h goes")
+        busy = busy_now()
+        for repo in repos():
+            _, out = sh("git", "-C", str(repo), "worktree", "list", "--porcelain")
+            for b in [b for b in out.split("\n\n") if b][1:]:
+                info = dict((l.split(" ", 1) + [""])[:2] for l in b.splitlines())
+                wt = Path(info["worktree"])
+                if not wt.exists() or "locked" in info:
+                    continue
+                _, gitdir = sh("git", "-C", str(wt), "rev-parse", "--git-dir")
+                _, ct = sh("git", "-C", str(wt), "log", "-1", "--format=%ct")
+                idx = Path(gitdir if os.path.isabs(gitdir) else wt / gitdir, "index")
+                last = max(int(ct or 0), idx.stat().st_mtime if idx.exists() else 0)
+                clean_targets(wt, wt_last(wt, last), busy)
+    finally:
+        APPLY, IDLE_TARGET = old
+
+
+def mem_watch():
+    _, swap = sh("sysctl", "-n", "vm.swapusage")
+    used = float(re.search(r"used = ([\d.]+)M", swap)[1])
+    _, lvl = sh("sysctl", "-n", "kern.memorystatus_vm_pressure_level")
+    level = int(lvl or 1)  # 1 normal, 2 warn (yellow), 4 critical (red)
+    mem = {}  # pid -> MB, includes compressed pages (ps RSS hides those)
+    for l in sh("top", "-l", "1", "-o", "mem", "-n", "5000", "-stats", "pid,mem")[1].splitlines():
+        m = re.match(r"\s*(\d+)\s+([\d.]+)([KMG])", l)
+        if m:
+            mem[int(m[1])] = float(m[2]) * {"K": 1 / 1024, "M": 1, "G": 1024}[m[3]]
+    surf = cmux_surfaces()
+    ot = orca_terminals()
+    clients = claude_processes(ot)
+    # every Claude session is a daemon job; the session process holds rv/<job id>.sock
+    jobs_by_pid = {}
+    for l in sh("lsof", "-U", "-Fpn")[1].splitlines():
+        if l.startswith("p"):
+            cur = int(l[1:])
+        elif l.startswith("n") and "/rv/" in l and l.endswith(".sock"):
+            jobs_by_pid[cur] = l.rsplit("/", 1)[1][:-5]
+    rows = []
+    ppid = {int(a): int(b) for a, b in (l.split() for l in sh("ps", "-axo", "pid=,ppid=")[1].splitlines())}
+    _, ps = sh("ps", "-axo", "pid=,etime=,command=")
+    # Exact cmux tab of each Claude terminal client (`claude attach <job>`, or a one-session pane), from its
+    # environment: more reliable than matching the session name against tab titles.
+    _, env = sh("ps", "-E", "-axo", "pid=,command=")
+    ws_of = {}  # job id or session uuid -> CMUX_SURFACE_ID
+    for l in env.splitlines():
+        s = re.search(r"\bCMUX_SURFACE_ID=([0-9A-F-]{36})", l)
+        k = re.search(r"(?<![\w.-])claude (?:attach ([0-9a-f]{8})\b|.*?--(?:resume|session-id)[ =]([0-9a-f-]{36}))", l)
+        if s and k:
+            ws_of.setdefault(k[1] or k[2], s[1])
+    for l in ps.splitlines():
+        pid, et, cmd = l.split(None, 2)
+        pid = int(pid)
+        if mem.get(pid, 0) < 150:
+            continue
+        label = cmd.split()[0].rsplit("/", 1)[-1]
+        if pid in jobs_by_pid and not (JOBS / jobs_by_pid[pid] / "state.json").exists():
+            jobs_by_pid.pop(pid)  # pre-warmed spare: owns its future job id, no session yet
+        client = clients.get(pid, {})
+        terminal = ot.get(client.get("handle"))
+        one = re.search(r"--(?:resume|session-id)[ =]([0-9a-f-]{36})", cmd) if label == "claude" else None
+        if terminal and client.get("sid") and not is_job(client["sid"]):
+            one = (None, client["sid"])
+        if one and pid not in jobs_by_pid:
+            # One-session pane (default since 2026-11-07): a foreground `claude`, not a daemon job, so it
+            # holds no rv/<job>.sock. Listed as a session, but it cannot be paused with `claude stop`.
+            sid = one[1]
+            tab = None if terminal else surf.get(ws_of.get(sid))
+            name = terminal["tabTitle"] if terminal else (session_title(sid, ws_of.get(sid, "")) or (tab[1] if tab else sid[:8]))
+            cwd = pid_cwd(pid)
+            where = orca_label(terminal) if terminal else (f"group={tab[0]} workspace={tab[1]}" if tab else "not open in a cmux tab")
+            label = f"Claude session {sid[:8]} \"{name}\" [single] {where}  {cwd.replace(str(HOME), '~')}"
+            rows.append((mem[pid], pid, et, label, {
+                "mb": round(mem[pid]), "pid": pid, "up": et, "label": label, "job": sid, "single": True,
+                "name": name, "state": "single", "cwd": cwd, "group": tab[0] if tab else None,
+                "workspace": terminal["tabTitle"] if terminal else (tab[1] if tab else None),
+                "orca_terminal": client.get("handle"), "orca_folder": terminal["folder"] if terminal else None,
+                "ws_id": tab[4] if tab and len(tab) > 4 else None}))
+            continue
+        if pid in jobs_by_pid:
+            jid = jobs_by_pid[pid]
+            name, state, cwd = job_info(jid)
+            terminal = terminal or next((ot[c["handle"]] for c in clients.values()
+                                         if c["sid"] == jid and c.get("handle") in ot), None)
+            tab = None if terminal else (surf.get(ws_of.get(jid)) or find_tab(surf, name)[1])
+            where = orca_label(terminal) if terminal else (f"group={tab[0]} workspace={tab[1]}" if tab else "not open in a cmux tab")
+            label = f"Claude job {jid} \"{name}\" [{state}] {where}  {cwd.replace(str(HOME), '~')}"
+        elif "bg-spare" in cmd or "/claude/versions/" in cmd:
+            _, cw = sh("lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn")
+            cwd = next((x[1:] for x in cw.splitlines() if x.startswith("n")), "")
+            label = "Claude 預熱備用程序（還沒開始任何 session）  " + cwd.replace(str(HOME), "~")
+        else:
+            _, cw = sh("lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn")
+            cwd = next((x[1:] for x in cw.splitlines() if x.startswith("n")), "")
+            if cwd.startswith(str(HOME) + "/"):
+                label += "  " + cwd.replace(str(HOME), "~")
+        info = {"mb": round(mem[pid]), "pid": pid, "up": et, "label": label}
+        cache_mb = dir_mb(Path(cwd) / ".next/dev") if cmd.startswith("next-server") and cwd else 0
+        # Every dev server under ~/Projects is listed; hot = over a threshold, highlighted in the panel.
+        if DEV_RE.search(cmd) and under(cwd, [PROJECTS]):
+            owner = dev_owner(pid, jobs_by_pid)
+            how = dev_restart_method(pid)
+            label = (f"dev server {label}  " + (f"開自 \"{owner}\"" if owner else "不知道是誰開的")
+                     + (f"  .next/dev 快取 {cache_mb / 1024:.1f}G" if cache_mb else ""))
+            info.update(label=label, dev=True, hot=mem[pid] > DEV_HOT_MB or cache_mb > DEV_CACHE_MB, cwd=cwd, owner=owner, cache_mb=cache_mb,
+                        restart=how[0] if how else None, restart_arg=Path(how[1]).name if how and how[0] == "next"
+                        else how[2].removeprefix("pm2 restart ") if how else None)
+        if ppid.get(pid) == 1 and mem[pid] > ORPHAN_MB and TEST_RE.search(cmd):
+            runner = TEST_RE.search(cmd)[0].replace("node --test", "node:test")
+            info.update(label=f"orphaned {runner} worker  {cwd.replace(str(HOME), '~')}", orphan=True, runner=runner, cwd=cwd)
+        if pid in jobs_by_pid:
+            info.update(job=jid, name=name, state=state, cwd=cwd,
+                        group=tab[0] if tab else None, workspace=terminal["tabTitle"] if terminal else (tab[1] if tab else None),
+                        orca_terminal=terminal["handle"] if terminal else None, orca_folder=terminal["folder"] if terminal else None,
+                        ws_id=tab[4] if tab and len(tab) > 4 else None)
+        rows.append((mem[pid], pid, et, label, info))
+    rows.sort(reverse=True)
+    claude = [r for r in rows if r[3].startswith(("Claude job", "Claude session"))]
+    try:
+        old = TREND.read_text().splitlines() if TREND.exists() else []
+        TREND.write_text("\n".join(trend_add(old, time.strftime("%Y-%m-%dT%H"),
+                                             shutil.disk_usage(str(HOME)).free / 1e9, used / 1024)) + "\n")
+    except (OSError, ValueError) as e:
+        print(f"trend: {e}")
+    head = (time.strftime("%F %T") + f"  swap {used / 1024:.1f}G  pressure level {level}  "
+            f"disk {shutil.disk_usage(str(HOME)).free / 1e9:.0f}G free  "
+            f"Claude sessions {len(claude)} using {sum(r[0] for r in claude) / 1024:.1f}G (budget 6-8 sessions)")
+    apps = app_totals(mem)
+    by_app = "按 App 加總:\n" + "\n".join(f"{mb / 1024:6.1f}G  {a}（{n} 個程序）" for a, mb, n in apps[:8])
+    body = "\n".join(f"{r[0]:6.0f}M  pid {r[1]:<6} up {r[2]:>11}  {r[3]}" for r in rows[:30])
+    session_pid = {r[4]["pid"]: r[4]["name"] for r in rows if r[4].get("job") and r[4].get("name")}
+    owner_of = lambda p: next((session_pid[a] for a in ancestors(p)[1:] if a in session_pid), None)
+    advice = mem_advice(rows, apps, owner_of)
+    import json
+    cwd_of, cur = {}, None
+    for l in sh("lsof", "-d", "cwd", "-Fpn")[1].splitlines():
+        if l.startswith("p"):
+            cur = int(l[1:])
+        elif l.startswith("n"):
+            cwd_of[cur] = l[1:]
+    builds = {wt: next((o for p, c in cwd_of.items() if (c == wt or c.startswith(wt + "/")) and (o := owner_of(p))), None)
+              for wt in rust_builds(NOW - 3600)}
+    try:
+        hist = json.loads(DISK_HIST.read_text())
+    except (OSError, ValueError):
+        hist = []
+    burst, hist = build_burst(builds, hist, shutil.disk_usage(str(HOME)).free / 1e9, NOW)
+    DISK_HIST.write_text(json.dumps(hist))
+    advice = burst + advice
+    if burst and APPLY and not (BURSTSTAMP.exists() and NOW - BURSTSTAMP.stat().st_mtime < 3600):
+        BURSTSTAMP.touch()  # ponytail: own hourly stamp; this warns before swap is hot, the swap one after
+        msg = burst[0].replace('"', "'")
+        subprocess.run(["osascript", "-e", f'display notification "{msg}" with title "編譯量暴增"'])
+    todo = "建議處理:\n" + ("\n".join(f"- {x}" for x in advice) or "- 沒有明確的大戶，先看上面的清單") + "\n\n"
+    MEMFILE.write_text(head + "\n\n" + todo + by_app + "\n\n" + body + "\n")
+    import json
+    MEMJSON.write_text(json.dumps({"at": time.strftime("%F %T"), "swap_gb": round(used / 1024, 1),
+                                   "level": level, "hot": used > SWAP_LIMIT_MB or level >= 2, "advice": advice,
+                                   "apps": [{"app": a, "mb": round(mb), "n": n} for a, mb, n in apps[:8]],
+                                   "rows": [r[4] for i, r in enumerate(rows) if i < 40 or r[4].get("orphan") or r[4].get("dev")]}, ensure_ascii=False))
+    print(head + "\n" + body)
+    hot = used > SWAP_LIMIT_MB or level >= 2
+    recent = MEMSTAMP.exists() and NOW - MEMSTAMP.stat().st_mtime < 3600
+    if hot and not recent and APPLY:
+        MEMSTAMP.touch()
+        def short(r):
+            if r[4].get("dev"):
+                return "dev server " + r[4]["cwd"].rsplit("/", 1)[-1][:20]
+            parts = r[3].split('"')
+            return (parts[1] if len(parts) > 2 else r[3])[:24]
+        top3 = "; ".join(f"{r[0] / 1024:.1f}G {short(r)}" for r in rows[:3])
+        first = advice[0].replace('"', "'") if advice else f"最重: {top3}"
+        msg = f"swap {used / 1024:.0f}G. {first}. 詳見 ~/.claude/devclean-memory.txt"
+        subprocess.run(["osascript", "-e", f'display notification "{msg}" with title "記憶體吃緊"'])
+
+
+PAUSED = HOME / ".cache/devclean-paused.json"
+CLAUDE_BIN = os.environ.get("CLAUDE_BIN") or shutil.which("claude") or str(HOME / ".local/bin/claude")
+WATCH_MTIME = None
+
+
+def remember_paused(job, name):
+    """Remember which cmux tab showed this session, so `--watch` reopens it when that workspace is selected."""
+    import json
+    surf = {}
+    try:
+        surf = json.loads(CMUX_CACHE.read_text())
+    except (OSError, ValueError):
+        pass
+    sid, v = find_tab(surf, name)
+    hit = (sid, v or [None] * 5)
+    try:
+        paused = json.loads(PAUSED.read_text())
+    except (OSError, ValueError):
+        paused = {}
+    paused[job] = {"name": name, "surface": hit[0], "ws_id": hit[1][4], "cwd": job_info(job)[2],
+                   "at": time.strftime("%F %T")}
+    PAUSED.write_text(json.dumps(paused, ensure_ascii=False, indent=1))
+
+
+CMUX_SESSION = HOME / "Library/Application Support/cmux/session-com.cmuxterm.app.json"
+
+
+def custom_titles():
+    """workspace id -> title the user set by hand ('' = none: the title follows the terminal)."""
+    import json
+    try:
+        d = json.loads(CMUX_SESSION.read_text())
+    except (OSError, ValueError):
+        return {}
+    return {ws.get("workspaceId"): (ws.get("customTitle") or "").strip()
+            for w in d.get("windows", []) for ws in w.get("tabManager", {}).get("workspaces", [])}
+
+
+MARKS = HOME / ".cache/devclean-sidebar-marks.json"
+JOB_STATE = {"working": "working", "blocked": "blocked", "limited": "limited", "done": "done"}  # live_state -> sidebar mark
+
+
+def attached_jobs():
+    """{cmux workspace id: background job id} for panes running `claude attach <job>`. cmux's own agent
+    detection misses these: the session runs in the job daemon, outside the cmux claude wrapper."""
+    out = {}
+    for l in sh("ps", "-E", "-axo", "pid=,command=")[1].splitlines():
+        if re.search(r"\bORCA_TERMINAL_HANDLE=term_", l):
+            continue
+        k = re.search(r"(?<![\w.-])claude attach ([0-9a-f]{8})\b", l)
+        ws = re.search(r"\bCMUX_WORKSPACE_ID=([0-9A-Fa-f-]{36})", l)
+        if k and ws:
+            out.setdefault(ws[1], k[1])
+    return out
+
+
+def blocked_detail(timeline):
+    """detail of the first entry of the job's current blocked run: why it blocked (later entries of the
+    same run can carry other text, e.g. a compaction summary)."""
+    import json
+    try:
+        with open(timeline, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 16384))
+            lines = f.read().decode("utf-8", "replace").splitlines()[1:]
+    except OSError:
+        return None
+    first = None
+    for l in reversed(lines):
+        try:
+            d = json.loads(l)
+        except ValueError:
+            continue
+        if d.get("state") != "blocked":
+            break
+        first = d.get("detail")
+    return first
+
+
+def blocked_since(timeline):
+    """Epoch when the job's current run of "blocked" entries began (from the tail of timeline.jsonl)."""
+    import json, calendar
+    try:
+        with open(timeline, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 16384))
+            lines = f.read().decode("utf-8", "replace").splitlines()[1:]
+    except OSError:
+        return None
+    since = None
+    for l in reversed(lines):
+        try:
+            d = json.loads(l)
+        except ValueError:
+            continue
+        if d.get("state") != "blocked":
+            break
+        try:
+            since = calendar.timegm(time.strptime(d["at"][:19], "%Y-%m-%dT%H:%M:%S"))
+        except (KeyError, ValueError):
+            break
+    return since
+
+
+def sidebar_marks(paused, attached, have):
+    """{ws_id: "devclean:<state>@<epoch>"} for the cmux sidebar. paused wins over a job's own state.
+    A job mark keeps its old epoch while the state is unchanged, so the sidebar can show "工作中 15m"."""
+    import json
+    out = {}
+    for ws, job in attached.items():
+        try:
+            state = json.loads((JOBS / job / "state.json").read_text())
+        except (OSError, ValueError):
+            state = {}
+        st = JOB_STATE.get(live_state(job, state))
+        old = have.get(ws, "")
+        if st:
+            out[ws] = old if old.startswith(f"devclean:{st}@") else f"devclean:{st}@{int(time.time())}"
+    for e in paused.values():
+        if e.get("ws_id"):
+            try:
+                at = int(time.mktime(time.strptime(e.get("at", ""), "%Y-%m-%d %H:%M:%S")))
+            except ValueError:
+                at = 0
+            out[e["ws_id"]] = f"devclean:paused@{at}"
+    return out
+
+
+def sync_sidebar_marks(cmux, paused, log):
+    """Mirror devclean's view into the cmux sidebar. A custom sidebar cannot read files, but it sees each
+    workspace's `progress`, so a workspace gets progress 0 labelled devclean:<state>@<epoch>
+    (paused, or a background job's working / blocked / done).
+    Marks we set are remembered in MARKS so they are cleared when they no longer apply, even across
+    watcher restarts.
+    ponytail: a marked workspace's own progress bar is replaced; no tool here sets one."""
+    import json
+    try:
+        have = json.loads(MARKS.read_text())
+    except (OSError, ValueError):
+        have = {}
+    want = sidebar_marks(paused, attached_jobs(), have)
+    if want == have:
+        return
+    for ws, label in want.items():
+        if have.get(ws) != label:
+            sh(cmux, "set-progress", "0", "--label", label, "--workspace", ws)
+    for ws in have.keys() - want.keys():
+        sh(cmux, "clear-progress", "--workspace", ws)
+    MARKS.write_text(json.dumps(want))
+    log.write(time.strftime("%F %T") + f" sidebar marks: {len(want)} set, {len(have.keys() - want.keys())} cleared\n")
+
+
+def keep_titles(cmux, log, lock, ev=None):
+    """A paused session's tab falls back to "claude agents", and a workspace without a custom title
+    shows that, hiding which session it held. Name such workspaces after their paused session.
+    A title the user set is never touched."""
+    import json
+    while True:  # ponytail: 3s poll of a small file; lives and dies with the watcher
+        with lock:
+            try:
+                paused = json.loads(PAUSED.read_text())
+            except (OSError, ValueError):
+                paused = {}
+            todo = [(j, e) for j, e in paused.items() if e.get("ws_id") and not e.get("titled")]
+            if todo:
+                custom = custom_titles()
+                for j, e in todo:
+                    if e["ws_id"] not in custom:
+                        continue  # workspace closed or not saved yet; retry next round
+                    if not custom[e["ws_id"]]:
+                        sh(cmux, "rename-workspace", "--workspace", e["ws_id"], "--", e["name"])
+                        log.write(time.strftime("%F %T") + f" named workspace {e['ws_id'][:8]} '{e['name']}'\n")
+                    e["titled"] = True
+                PAUSED.write_text(json.dumps(paused, ensure_ascii=False, indent=1))
+            drain_close_queue(cmux, log)
+            sync_sidebar_marks(cmux, paused, log)
+            if ev and os.stat(__file__).st_mtime != WATCH_MTIME:
+                # devclean changed since this watcher started: re-exec the new code. A watcher started in
+                # the afternoon once reopened one-session panes with the old agent-view path.
+                log.write(time.strftime("%F %T") + " devclean changed: restarting watcher\n")
+                ev.kill()
+                os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), "--watch"])
+        time.sleep(3)
+
+
+def code_mode(transcript):
+    """True for a session in Code Mode: it resumes only with CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1.
+    Claude records the mode as {"type":"repl-mode","replMode":...} lines; the last one wins.
+    claude-launcher.sh makes the same check."""
+    last = ""
+    try:
+        with open(transcript, errors="replace") as f:
+            for l in f:
+                if '"type":"repl-mode"' in l:
+                    last = l
+    except (OSError, TypeError):
+        return False
+    return '"replMode":true' in last
+
+
+def resume_cmd(sid, surface, wrapper=None):
+    """What the launcher runs for a restored one-session pane (custom wrapper panes stay on their wrapper)."""
+    w = PANE_WRAPPER if wrapper is None else wrapper
+    pf, cmd = w.get("panes_file"), w.get("command")
+    if isinstance(pf, str) and pf and isinstance(cmd, str) and cmd:
+        try:
+            matched = any(l.split()[:2] == [surface, "single"] for l in Path(pf).expanduser().read_text().splitlines())
+        except OSError:
+            matched = False
+        if matched:
+            return f"{Path(cmd).expanduser()} --resume {sid}"
+    env = "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 " if code_mode(next(HOME.glob(f".claude/projects/*/{sid}.jsonl"), None)) else ""
+    return f'{env}"${{CMUX_CLAUDE_WRAPPER_SHIM_ROOT:-{HOME}/.local/bin}}/claude" --resume {sid} --dangerously-skip-permissions'
+
+
+def reopen_single(cmux, sid, e, log):
+    """Type the resume command into the paused pane, only if it sits at a bare shell prompt."""
+    if not has_transcript(sid):
+        log.write(time.strftime("%F %T") + f" skip {sid[:8]} '{e['name']}': no transcript (session never got a message)\n")
+        return False
+    if single_pane(sid)[0]:
+        # Already open in another pane: a second client would share its transcript (claude-launcher.sh
+        # has the same guard; this path types the command itself and bypasses the launcher).
+        log.write(time.strftime("%F %T") + f" skip {sid[:8]} '{e['name']}': already open in another pane\n")
+        return False
+    scr = sh(cmux, "read-screen", "--surface", e["surface"], "--lines", "20")[1]
+    last = next((l for l in reversed(scr.splitlines()) if l.strip()), "")
+    if not re.search(r"[%$] ?$", last):
+        log.write(time.strftime("%F %T") + f" skip {sid[:8]} '{e['name']}': surface {str(e['surface'])[:8]} is not at a shell prompt\n")
+        return False
+    sh(cmux, "send", "--surface", e["surface"], "--", resume_cmd(sid, e["surface"]))
+    sh(cmux, "send-key", "--surface", e["surface"], "enter")
+    log.write(time.strftime("%F %T") + f" resumed {sid[:8]} '{e['name']}' in surface {e['surface'][:8]}\n")
+    return True
+
+
+def watch():
+    """Long-running, started from inside cmux (SessionStart hook). On workspace.selected, reopen a session
+    paused from that workspace's tab, using agents-restore's checked keystroke sequence. One attempt each."""
+    # Layout activeTabId is per group, not a global workspace-selection event.
+    # Never start a cmux watcher from an Orca session with inherited CMUX_* vars.
+    if os.environ.get("ORCA_TERMINAL_HANDLE") or not os.environ.get("CMUX_WORKSPACE_ID"):
+        print("devclean --watch: no-op outside cmux (Orca selection events are not supported).")
+        return
+    import fcntl, json
+    lock = open(HOME / ".cache/devclean-watch.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return  # already running
+    os.setsid() if os.getpid() != os.getsid(0) else None
+    log = open(HOME / "Library/Logs/devclean-watch.log", "a", buffering=1)
+    cmux = shutil.which("cmux") or "/Applications/cmux.app/Contents/Resources/bin/cmux"
+    ev = subprocess.Popen([cmux, "events", "--name", "workspace.selected", "--reconnect",
+                           "--no-heartbeat", "--no-ack"], stdout=subprocess.PIPE, text=True)
+    global WATCH_MTIME
+    WATCH_MTIME = os.stat(__file__).st_mtime
+    log.write(time.strftime("%F %T") + f" watch started pid {os.getpid()}\n")
+    import threading
+    plock = threading.Lock()
+    threading.Thread(target=keep_titles, args=(cmux, log, plock, ev), daemon=True).start()
+    for line in ev.stdout:  # ponytail: ends only when cmux events exits (cmux quit); hook restarts it
+        with plock:
+            try:
+                ws = json.loads(line).get("workspace_id")
+                paused = json.loads(PAUSED.read_text())
+            except (ValueError, OSError):
+                continue
+            hits = [(j, e) for j, e in paused.items() if ws and e.get("ws_id") == ws]
+        for job, e in hits:
+            # cmux starts a tab only when its workspace is first selected, ~2 s after this event, and that
+            # tab's claude-launcher.sh then takes the entry and reopens the session itself. A tab that was
+            # already running drops to a shell when paused, and is reopened here. Wait up to 8 s to tell which.
+            for _ in range(16):
+                try:
+                    if job not in json.loads(PAUSED.read_text()):
+                        break
+                except (ValueError, OSError):
+                    break
+                scr = sh(cmux, "read-screen", "--surface", e["surface"], "--lines", "20")[1]
+                last = next((l for l in reversed(scr.splitlines()) if l.strip()), "")
+                if re.search(r"[%$] ?$", last) or "describe a task" in scr or "⌕ n:" in scr:
+                    break
+                time.sleep(0.5)
+            with plock:  # one attempt only: claim the entry unless the launcher already took it
+                try:
+                    paused = json.loads(PAUSED.read_text())
+                except (ValueError, OSError):
+                    continue
+                if paused.pop(job, None) is None:
+                    log.write(time.strftime("%F %T") + f" {job[:8]} '{e['name']}': reopened by the tab's launcher\n")
+                    continue
+                PAUSED.write_text(json.dumps(paused, ensure_ascii=False, indent=1))
+            if e.get("kind") == "single":
+                reopen_single(cmux, job, e, log)
+                continue
+            env = dict(os.environ, CMUX_SURFACE_ID=e["surface"], CMUX_WORKSPACE_ID=ws)
+            log.write(time.strftime("%F %T") + f" reopen {job} '{e['name']}' in surface {e['surface'][:8]}\n")
+            # Pausing the session a tab showed drops that tab to a shell. Re-attach the job right there.
+            # (This used to relaunch the pane's launcher to get an agent view back, but since 2026-11-07 the
+            # launcher opens a fresh one-session pane instead, so the paused job never came back.)
+            scr = sh(cmux, "read-screen", "--surface", e["surface"], "--lines", "20")[1]
+            last = next((l for l in reversed(scr.splitlines()) if l.strip()), "")
+            if "describe a task" not in scr and "⌕ n:" not in scr:
+                if re.search(r"[%$] ?$", last):
+                    sh(cmux, "send", "--surface", e["surface"], "--", f"{CLAUDE_BIN} attach {job}")
+                    sh(cmux, "send-key", "--surface", e["surface"], "enter")
+                    log.write(time.strftime("%F %T") + "  tab was at a shell: attached the job\n")
+                else:
+                    log.write(time.strftime("%F %T") + "  tab is neither an agent view nor a shell: left alone\n")
+                continue
+            subprocess.Popen(["/bin/zsh", str(Path(__file__).resolve().parent / "agents-restore"), "open", e["name"]],
+                             env=env, cwd=e["cwd"] or str(HOME))
+
+
+# ---------- actions for the SwiftBar menu (~/.local/share/swiftbar/devclean.2m.py) ----------
+def jump(ws_id):
+    """Select a cmux workspace via AppleScript: works from outside cmux, unlike the cmuxOnly socket."""
+    if ws_id.startswith("term_"):
+        subprocess.run([ORCA_BIN, "terminal", "switch", "--terminal", ws_id, "--json"],
+                       capture_output=True, text=True, timeout=15)
+        return
+    script = f'''tell application "cmux"
+  repeat with w in windows
+    repeat with t in tabs of w
+      if id of t is "{ws_id}" then
+        select tab t
+        activate window w
+        return "ok"
+      end if
+    end repeat
+  end repeat
+end tell
+return "not found"'''
+    subprocess.run(["osascript", "-e", script], timeout=30)
+    subprocess.run(["open", "-a", "cmux"])
+
+
+def interactive_sessions():
+    """{pid: session id} of running foreground Claude clients, from the registry each one writes to
+    ~/.claude/sessions/<pid>.json. The command line is not enough: a `claude` typed by hand has no
+    session id in it, a client that restarted itself shows `versions/<v> --resume <path>.jsonl`, and
+    after an in-session /resume the argv id is the old session (seen 2026-11-16: right-click pause did
+    nothing). Background jobs ("bg") are left out: their env names the workspace that started them,
+    not the pane that shows them, so they stay matched by `claude attach <id>`."""
+    import json
+    out = {}
+    for f in (HOME / ".claude/sessions").glob("*.json"):
+        try:
+            e = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if e.get("kind") == "interactive" and e.get("pid") and e.get("sessionId"):
+            out[int(e["pid"])] = e["sessionId"]
+    return out
+
+
+def single_pane(sid):
+    """(pid, cmux surface id) of the foreground claude running session <sid> in a one-session pane:
+    by the session registry, else by `--resume/--session-id <sid>` in its command line."""
+    _, env = sh("ps", "-E", "-axo", "pid=,command=")
+    pids = {p for p, s in interactive_sessions().items() if s == sid}
+    lines = [l for l in env.splitlines() if l.split() and l.split()[0].isdigit()]
+    argv = rf"(?<![\w.-])claude .*--(?:resume|session-id)[ =]{re.escape(sid)}\b"
+    # Registry pid first: it is the claude process itself, not a `caffeinate -- claude` wrapper.
+    for l in [l for l in lines if int(l.split()[0]) in pids] or [l for l in lines if re.search(argv, l)]:
+        surf = re.search(r"\bCMUX_SURFACE_ID=([0-9A-F-]{36})", l)
+        orca = re.search(r"\bORCA_TERMINAL_HANDLE=(term_[\w-]+)", l)
+        return int(l.split()[0]), orca[1] if orca else (surf[1] if surf else None)
+    return None, None
+
+
+def is_job(j):
+    return (JOBS / j / "state.json").exists()
+
+
+def not_a_job(jobs):
+    """Ids that are neither a daemon job nor a live one-session pane, so nothing can pause them (a stale
+    panel page once sent such ids, and every pause failed with the name '?'). Returns display names."""
+    return [session_title(j) or j[:8] for j in jobs if not is_job(j) and not single_pane(j)[0]]
+
+
+def forked_to_bg(sid, ps=None):
+    """Id of a live background job forked from session <sid>, else None. "Background this session" forks the
+    conversation into a new job (`--session-id <job> --fork-session --resume .../<sid>.jsonl`) and the pane's
+    claude keeps registering as <sid> while it only shows the job. Pausing that pane by <sid> hides a working
+    session, and resuming <sid> wakes the pre-fork conversation instead."""
+    ps = sh("ps", "-axo", "command=")[1] if ps is None else ps
+    m = re.search(rf"--session-id ([0-9a-f-]{{36}}) --fork-session --resume \S*/{re.escape(sid)}\.jsonl\b", ps)
+    return m[1] if m else None
+
+
+def nap_pause(sid):
+    """nap keeps the tab's row in Orca's sidebar and brings it back there. --force: user already confirmed here."""
+    nap = nap_bin()
+    return bool(nap) and subprocess.run([sys.executable, nap, "pause", sid, "--yes", "--force"],
+                                        capture_output=True).returncode == 0
+
+
+def stop_single(sid, name):
+    """Pause a one-session pane: remember its tab, then end its claude. The transcript is already on disk,
+    and the launcher drops the pane to a shell, where `--watch` later types `claude --resume <sid>`."""
+    import json
+    if job := forked_to_bg(sid):
+        osa(f'display notification "{L("沒暫停：", "没暂停：", "Not paused: ")}{name}'
+            f'{L(" 已轉成背景工作 ", " 已转成后台任务 ", " runs on as background job ")}{job[:8]}" with title "devclean"')
+        return False
+    pid, surface = single_pane(sid)
+    if not pid:
+        return False
+    if surface and surface.startswith("term_"):
+        return nap_pause(sid)
+    if not has_transcript(sid):
+        # Claude writes the transcript on the first message, so an untouched pane has nothing to resume
+        # (`claude --resume` says "No conversation found"). End it without recording a pause.
+        os.kill(pid, signal.SIGTERM)
+        return True
+    tab = cmux_surfaces().get(surface) or [None] * 5
+    try:
+        paused = json.loads(PAUSED.read_text())
+    except (OSError, ValueError):
+        paused = {}
+    paused[sid] = {"name": name, "surface": surface, "ws_id": tab[4], "cwd": pid_cwd(pid),
+                   "at": time.strftime("%F %T"), "kind": "single"}
+    PAUSED.write_text(json.dumps(paused, ensure_ascii=False, indent=1))
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(20):  # up to 10 s for claude to exit
+        time.sleep(0.5)
+        if sh("ps", "-p", str(pid))[0] != 0:
+            return True
+    paused.pop(sid)
+    PAUSED.write_text(json.dumps(paused, ensure_ascii=False, indent=1))
+    return False
+
+
+def stop_session(job):
+    if not_a_job([job]):
+        osa(f'display notification "{L("找不到這個 session，可能已經結束：", "找不到这个 session，可能已经结束：", "Session not found, it may have ended: ")}{not_a_job([job])[0]}" with title "devclean"')
+        return
+    name = job_info(job)[0] if is_job(job) else session_title(job) or job[:8]
+    ask = (f'display dialog "暫停 Claude session「{name}」（{job}）？\\n對話會保留，之後用 claude attach {job} 接回。" '
+           'buttons {"取消", "暫停"} default button "取消" with title "devclean"')
+    if not YES and "暫停" not in subprocess.run(["osascript", "-e", ask], capture_output=True, text=True).stdout:
+        return
+    ok = do_stop(job, name)
+    msg = L("已暫停", "已暂停", "Paused") if ok else L("暫停失敗", "暂停失败", "Pause failed")
+    subprocess.run(["osascript", "-e", f'display notification "{msg}：{name}" with title "devclean"'])
+
+
+def do_stop(job, name):
+    if not is_job(job):
+        return stop_single(job, name)
+    ps = sh("ps", "-E", "-axo", "command=")[1]
+    if nap_bin() and re.search(rf"^\S*claude .*\battach {re.escape(job)}\b.*\bORCA_TERMINAL_HANDLE=term_", ps, re.M):
+        return nap_pause(job)  # shown in an Orca tab
+    claude = shutil.which("claude") or str(HOME / ".local/bin/claude")
+    out = subprocess.run([claude, "stop", job], capture_output=True, text=True)
+    if out.returncode == 0:
+        remember_paused(job, name)
+    return out.returncode == 0
+
+
+def kill_orphan(pid):
+    """Panel action (confirmed in the page): end an orphaned test worker. Re-checked now, because the pid
+    may have been reused since the panel read it: it must still have no parent and still be a test runner."""
+    pid = int(pid)
+    _, out = sh("ps", "-o", "ppid=,command=", "-p", str(pid))
+    parts = out.split(None, 1)
+    if len(parts) < 2 or parts[0] != "1" or not TEST_RE.search(parts[1]):
+        osa(f'display notification "{L("沒有結束：它已經不是沒有主人的測試程序", "没有结束：它已经不是没有主人的测试进程", "Not ended: no longer an orphaned test worker")} (pid {pid})" with title "devclean"')
+        return False
+    os.kill(pid, signal.SIGTERM)
+    for i in range(10):  # 5 s grace, then force
+        time.sleep(0.5)
+        if sh("ps", "-p", str(pid))[0] != 0:
+            return True
+    os.kill(pid, signal.SIGKILL)
+    return True
+
+
+def restart_dev(pid):
+    """Menu action: restart one dev server after a confirm dialog, then report whether its port came back."""
+    pid = int(pid)
+    how = dev_restart_method(pid)  # recomputed now: the menu's data may be minutes old
+    cwd = pid_cwd(pid).replace(str(HOME), "~")
+    if not how:
+        osa(f'display dialog "找不到安全的重啟方式：\n{cwd}\n\n請回到開它的 Claude session 裡重開。" buttons {{"好"}}')
+        return
+    ok = osa(f'display dialog "重啟這個 dev server？\n{cwd}\n\n方式：{how[2]}\n重啟中這個網址會中斷幾秒。" '
+             'buttons {"取消", "重啟"} default button "重啟"')
+    if "重啟" not in ok:
+        return
+    ok, msg = do_restart_dev(pid, how)
+    osa(f'display notification "{msg}" with title "dev server {"已重啟" if ok else "重啟失敗"}"')
+
+
+def do_restart_dev(pid, how):
+    """Restart, then wait up to 90s for another process to listen on the same port. -> (ok, message)"""
+    _, lp = sh("lsof", "-a", "-p", str(pid), "-nP", "-iTCP", "-sTCP:LISTEN", "-Fn")
+    port = next((x.rsplit(":", 1)[1] for x in lp.splitlines() if x.startswith("n")), "")
+    if not port:
+        return False, f"pid {pid} 沒有在監聽 port，可能已經重啟過"
+    old = None
+    if how[0] == "pm2":
+        sh(PM2, "restart", how[1])
+    else:
+        # Rename, don't delete: the running next-server still writes through its open files, which follow
+        # the rename; the new one starts on an empty cache. Delete the old copy once the old process is gone.
+        cache = Path(how[1]).parent / ".next/dev"
+        if cache.is_dir():
+            old = cache.with_name(f"dev.devclean-old-{int(time.time())}")
+            cache.rename(old)
+        os.utime(how[1])  # mtime only, content and git status unchanged
+    for i in range(90):
+        time.sleep(1)
+        _, now = sh("lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t")
+        new = [x for x in now.split() if x.isdigit() and int(x) != pid]
+        if new:
+            freed = ""
+            for _ in range(30):  # the old next-server may still flush into the renamed cache while exiting
+                if sh("ps", "-p", str(pid))[0] != 0:
+                    break
+                time.sleep(1)
+            if old:
+                mb = dir_mb(old)
+                shutil.rmtree(old, ignore_errors=True)
+                freed = f"，清掉快取 {mb / 1024:.1f}G"
+            return True, f"port {port} 在 {i + 1} 秒後重新起來（pid {new[0]}）{freed}"
+    return False, (f"90 秒內 port {port} 沒有重新起來，請到開它的 session 看 log"
+                   + (f"。舊快取留在 {old}" if old else ""))
+
+
+def panel_json():
+    """Everything the menu bar panel shows, as one JSON object on stdout (refreshes the memory data first)."""
+    import json
+    subprocess.run([sys.executable, __file__, "--mem"], capture_output=True)
+    try:
+        m = json.loads(MEMJSON.read_text())
+    except (OSError, ValueError):
+        m = {}
+    try:
+        paused = prune_paused(json.loads(PAUSED.read_text()))
+    except (OSError, ValueError):
+        paused = {}
+    research = live_research()
+    agents, agents_paused = other_agents()
+    du = shutil.disk_usage(HOME)
+    rows = m.get("rows", [])
+    print(json.dumps({
+        "at": m.get("at"), "swap_gb": m.get("swap_gb"), "level": m.get("level"), "hot": m.get("hot"),
+        "apps": m.get("apps", []),
+        "sessions": [r for r in rows if r.get("job")],
+        "dev": [r for r in rows if r.get("dev")],
+        "orphans": [r for r in rows if r.get("orphan")],
+        "paused": [dict(e, job=j, name=tab_title(e.get("surface")) or e.get("name")) for j, e in paused.items()],
+        "disk_free_gb": round(du.free / 1e9), "disk_total_gb": round(du.total / 1e9),
+        "research": [l.replace(str(HOME), "~").strip() for l in research],
+        "agents": agents, "agents_paused": agents_paused,
+    }, ensure_ascii=False))
+
+
+def nap_bin():
+    """nap holds the rules for agents other than Claude; devclean only shows and calls it."""
+    import glob
+    extra = [str(NAP_BIN)] if NAP_BIN else []
+    return shutil.which("nap") or next(iter(sorted(glob.glob(str(HOME / ".claude/plugins/cache/*/nap/*/bin/nap")))), None) \
+        or next((p for p in extra if os.path.exists(p)), None)
+
+
+def other_agents():
+    """Codex, Gemini, ... sessions from `nap sessions --others --json`: running rows and paused entries."""
+    import json
+    nap = nap_bin()
+    if not nap:
+        return [], []
+    try:
+        d = json.loads(subprocess.run([sys.executable, nap, "sessions", "--others", "--json"],
+                                      capture_output=True, text=True, timeout=30).stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return [], []
+    run = [{"sid": r["sid"], "agent": r["agent"], "mb": r.get("mem_mb", 0),
+            "idle_h": r.get("idle_h"), "state": r["state"], "where": r.get("label") or "", "cwd": r.get("cwd") or "",
+            "keep": "; ".join(r.get("blockers") or [])} for r in d.get("sessions", [])]
+    paused = [{"sid": k, "agent": v.get("agent"), "where": v.get("label") or "", "cwd": v.get("cwd") or "",
+               "at": v.get("at"), "command": v.get("command")} for k, v in d.get("paused", {}).items()]
+    return run, paused
+
+
+def agent_action(verb, sid):
+    """Panel action: pause or resume one non-Claude session through nap (the panel already asked to confirm)."""
+    nap = nap_bin()
+    if not nap:
+        return
+    args = [sys.executable, nap, verb, sid] + (["--yes"] if verb == "pause" else [])
+    r = subprocess.run(args, capture_output=True, text=True, timeout=180)
+    if r.returncode:
+        msg = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["?"]
+        osa('display notification "%s" with title "devclean"' % msg[0][:120].replace('"', "'"))
+
+
+def osa(script):
+    return subprocess.run(["osascript", "-e", script], capture_output=True, text=True).stdout.strip()
+
+
+def batch():
+    """Multi-select dialog: pause running sessions or reopen paused ones in their cmux tabs."""
+    import json
+    try:
+        m = json.loads(MEMJSON.read_text())
+    except (OSError, ValueError):
+        m = {"rows": []}
+    try:
+        paused = json.loads(PAUSED.read_text())
+    except (OSError, ValueError):
+        paused = {}
+    items = []  # (label, kind, job)
+    for r in m["rows"]:
+        if r.get("job") and r["job"] not in paused:
+            items.append((f"運行中  {r['mb']}M  {r['name']}  [{r['state']}]", "run", r["job"]))
+    for job, e in paused.items():
+        where = "有 cmux 分頁" if e.get("ws_id") else "沒有分頁"
+        items.append((f"已暫停  {e['name']}  ({where}，{e['at'][5:16]} 暫停)", "paused", job))
+    if not items:
+        osa('display dialog "目前沒有可管理的 session" buttons {"好"} with title "devclean"'); return
+    labels = [f"{i + 1:02d}  " + t.replace('"', "'") for i, (t, _, _) in enumerate(items)]
+    lst = "{" + ", ".join('"' + l + '"' for l in labels) + "}"
+    picked = osa(f'''set r to choose from list {lst} with title "devclean 批量管理" with prompt "按住 ⌘ 可複選" with multiple selections allowed
+if r is false then return ""
+set AppleScript's text item delimiters to linefeed
+return r as text''')
+    chosen = [items[int(l[:2]) - 1] for l in picked.splitlines() if l[:2].isdigit()]
+    if not chosen:
+        return
+    runs = [c for c in chosen if c[1] == "run"]
+    pz = [c for c in chosen if c[1] == "paused"]
+    btn = osa(f'button returned of (display dialog "選了 {len(runs)} 個運行中、{len(pz)} 個已暫停的 session。" '
+              f'buttons {{"取消", "批量接回已暫停", "批量暫停運行中"}} default button "取消" with title "devclean")')
+    done = []
+    if btn == "批量暫停運行中":
+        for _, _, job in runs:
+            n = job_info(job)[0]
+            done.append(("已暫停 " if do_stop(job, n) else "暫停失敗 ") + n)
+    elif btn == "批量接回已暫停":
+        for _, _, job in pz:
+            e = paused[job]
+            if e.get("ws_id"):  # selecting the workspace makes --watch (inside cmux) reopen it there
+                jump(e["ws_id"]); time.sleep(8)
+                done.append("接回 " + e["name"])
+            else:
+                done.append("沒有分頁，請在 agent view 手動打開 " + e["name"])
+    if done:
+        msg = "\\n".join(done).replace('"', "'")
+        osa(f'display dialog "{msg}" buttons {{"好"}} with title "devclean"')
+
+
+def stop_many(jobs):
+    """Panel action: pause several sessions after one confirm dialog."""
+    jobs = [j for j in jobs.split(",") if j]
+    skipped = not_a_job(jobs)
+    jobs = [j for j in jobs if is_job(j) or single_pane(j)[0]]
+    names = [job_info(j)[0] if is_job(j) else session_title(j) or j[:8] for j in jobs]
+    listing = "\\n".join(n.replace('"', "'") for n in names[:12])
+    if jobs and not YES and "暫停" not in osa(f'display dialog "暫停這 {len(jobs)} 個 session？對話會保留。\\n\\n{listing}" '
+                                    'buttons {"取消", "暫停"} default button "取消" with title "devclean"'):
+        return
+    failed = [n for j, n in zip(jobs, names) if not do_stop(j, n)]
+    n = len(jobs) - len(failed)
+    msg = L(f"已暫停 {n} 個", f"已暂停 {n} 个", f"Paused {n}") + (L("，失敗：", "，失败：", "; failed: ") + "、".join(failed) if failed else "") \
+        + (L("；找不到、已略過：", "；找不到、已略过：", "; not found, skipped: ") + "、".join(skipped) if skipped else "")
+    osa(f'display notification "{msg}" with title "devclean"')
+
+
+def sessions_in_workspaces(ws_ids):
+    """Session ids (daemon job or one-session uuid) whose claude client runs in one of these cmux workspaces,
+    read from each process's CMUX_WORKSPACE_ID (no memory threshold, unlike the panel rows)."""
+    want = {w.upper() for w in ws_ids}
+    reg = interactive_sessions()
+    found, argv_ids = {}, {}  # workspace -> ids from attach/registry, and from argv as a fallback
+    for l in sh("ps", "-E", "-axo", "pid=,command=")[1].splitlines():
+        if re.search(r"\bORCA_TERMINAL_HANDLE=term_", l):
+            continue
+        ws = re.search(r"\bCMUX_WORKSPACE_ID=([0-9A-Fa-f-]{36})", l)
+        if not ws or ws[1].upper() not in want:
+            continue
+        w, pid = ws[1].upper(), int(l.split()[0])
+        k = re.search(r"(?<![\w.-])claude (?:attach ([0-9a-f]{8})\b|.*?--(?:resume|session-id)[ =]([0-9a-f-]{36}))", l)
+        sid = (k and k[1]) or reg.get(pid)
+        if sid:
+            found.setdefault(w, []).append(sid)
+        elif k and k[2]:
+            argv_ids.setdefault(w, []).append(k[2])
+    # The argv id is only trusted in a workspace with no registry/attach hit: there it may be stale.
+    ids = [i for w in want for i in found.get(w) or argv_ids.get(w) or []]
+    return list(dict.fromkeys(ids))
+
+
+def who(target):
+    """`devclean --who <workspace id, id prefix or title>`: which Claude session runs in that cmux workspace,
+    by the name SendMessage/ListAgents use. Needed because a renamed workspace keeps its job's original name,
+    and `cmux agent message` cannot reach a background-job pane (`claude attach`): cmux sees no agent there
+    and only queues the message."""
+    import json
+    t = target.strip()
+    ot = orca_terminals()
+    try:
+        clients = claude_processes(ot)
+    except OSError as e:
+        print(f"Cannot inspect live Claude processes: {e}", file=sys.stderr)
+        sys.exit(1)
+    titles = lambda v: (v.get("tabTitle") or "", v.get("title") or "", v.get("handle") or "", v.get("tabId") or "")
+    exact = {h for h, v in ot.items() if any(t.casefold() == n.casefold() for n in titles(v))}
+    matches = exact or {h for h, v in ot.items() if any(t.casefold() in n.casefold() for n in titles(v))}
+    orca_sids = [c["sid"] for c in clients.values() if c.get("handle") in matches]
+    seen = set(re.findall(r"\bCMUX_WORKSPACE_ID=([0-9A-Fa-f-]{36})", sh("ps", "-E", "-axo", "command=")[1]))
+    wss = [w for w in seen if w.upper().startswith(t.upper())] if re.fullmatch(r"[0-9A-Fa-f-]{4,36}", t) else []
+    if not wss:
+        cmux = shutil.which("cmux") or "/Applications/cmux.app/Contents/Resources/bin/cmux"
+        try:
+            ws = json.loads(sh(cmux, "--json", "--id-format", "uuids", "list-workspaces")[1])
+            ws = ws.get("workspaces", ws) if isinstance(ws, dict) else ws
+        except (ValueError, OSError):
+            ws = []
+        wss = [w["id"] for w in ws if w.get("title", "").casefold() == t.casefold()] or \
+              [w["id"] for w in ws if t.casefold() in w.get("title", "").casefold()]
+    reg = []
+    for f in (HOME / ".claude/sessions").glob("*.json"):
+        try:
+            reg.append(json.loads(f.read_text()))
+        except (OSError, ValueError):
+            pass
+    cmux_sids = sessions_in_workspaces(wss)
+    # Migrated clients can retain CMUX_* from their former pane. Actual Orca ownership wins,
+    # even when a different Orca tab was requested. Waiting migration shells never enter clients.
+    orca_owned = {c["sid"] for c in clients.values() if c.get("handle")}
+    cmux_sids = [sid for sid in cmux_sids if sid not in orca_owned
+                 and any(c["sid"] == sid for c in clients.values())]
+    sids = list(dict.fromkeys(orca_sids + cmux_sids))
+    if not sids:
+        print(f"No running Claude session in workspace {t} (matched: {', '.join(w[:8] for w in wss) or 'none'}).")
+        sys.exit(1)
+    for sid in sids:
+        owners = {pid for pid, c in clients.items() if c["sid"] == sid
+                  and (c.get("handle") in matches if sid in orca_sids else not c.get("handle"))}
+        e = next((r for r in reg if r.get("pid") in owners and (r.get("sessionId") or "").startswith(sid)), None)
+        e = e or next((r for r in reg if (r.get("sessionId") or "").startswith(sid)), None)
+        if e:
+            print(f"SendMessage to: {e.get('name')}    ({e.get('kind')}, {e.get('status')}, session {sid[:8]})")
+        else:
+            print(f"session {sid[:8]}: running here but not in the session list (no SendMessage name)")
+
+
+def orca_selftest():
+    """Read-only fixtures: no process signals, terminal input, or live state mutations."""
+    import contextlib, io, json, tempfile
+    from unittest.mock import patch
+    module = sys.modules[__name__]
+    a, b, c = ("a" * 8 + "-1111-1111-1111-" + "1" * 12,
+               "b" * 8 + "-2222-2222-2222-" + "2" * 12,
+               "c" * 8 + "-3333-3333-3333-" + "3" * 12)
+    ws = "12345678-1111-1111-1111-111111111111"
+    terms = {"term_live": {"handle": "term_live", "connected": True, "folder": "Projects",
+                           "tabTitle": "GTM", "title": "terminal title", "tabId": "tab-live"},
+             "term_wait": {"handle": "term_wait", "connected": True, "folder": "acme",
+                           "tabTitle": "acme-be/server", "title": "waiting", "tabId": "tab-wait"}}
+    rows = ["10 1 ttys1 /bin/zsh", "11 10 ttys1 /x/claude/versions/2.1.334 --resume " + b,
+            "20 1 ttys2 /bin/zsh -c while kill -0 30; do sleep 2; done; claude --resume " + c,
+            "30 1 ttys3 /x/claude --resume " + c,
+            "40 10 ttys1 /x/claude attach deadbeef", "41 1 ?? /x/claude --resume " + a,
+            "50 1 ttys1 /x/claude", "60 1 ttys4 /x/claude --resume " + b]
+    env = ["10 /bin/zsh ORCA_TERMINAL_HANDLE=term_live",
+           "11 /x/claude --resume " + b + " CMUX_WORKSPACE_ID=" + ws,
+           "20 /bin/zsh -c claude --resume " + c + " ORCA_TERMINAL_HANDLE=term_wait",
+           "30 /x/claude --resume " + c + " CMUX_WORKSPACE_ID=" + ws,
+           "40 /x/claude attach deadbeef", "50 /x/claude", "60 /x/claude ORCA_TERMINAL_HANDLE=term_stale"]
+    reg = [{"pid": 11, "sessionId": a, "kind": "interactive", "name": "GTM", "status": "idle"},
+           {"pid": 30, "sessionId": c, "kind": "interactive", "name": "server", "status": "working"},
+           {"pid": 41, "sessionId": a, "kind": "bg"},
+           {"pid": 50, "sessionId": b, "kind": "interactive", "name": "by-tty", "status": "idle"}]
+    got = claude_processes(terms, rows, env, reg)
+    assert got[11] == {"sid": a, "handle": "term_live"}  # registry beats stale argv
+    assert got[30] == {"sid": c, "handle": None}
+    assert got[40] == {"sid": "deadbeef", "handle": "term_live"}
+    assert got[50]["handle"] == "term_live"  # tty/ancestor fallback for bare Claude
+    assert got[60]["handle"] is None  # stale handles are never trusted
+    assert 20 not in got and 41 not in got  # shell loop and detached daemon are not clients
+    assert not any(x.get("handle") == "term_wait" for x in got.values())
+    assert claude_processes({h: dict(t, connected=False) for h, t in terms.items()}, rows, env, reg)[11]["handle"] is None
+    # A new process with a different tty has no ownership merely because its title matches.
+    assert orca_label(terms["term_live"]) == "Orca folder=Projects tab=GTM"
+    with tempfile.TemporaryDirectory() as d:
+        home = Path(d)
+        (home / ".claude/sessions").mkdir(parents=True)
+        for e in reg:
+            (home / f".claude/sessions/{e['pid']}.json").write_text(json.dumps(e))
+        def fake_sh(*cmd, **kw):
+            if cmd[0] == "ps":
+                return 0, "\n".join(env if "-E" in cmd else rows)
+            return 0, json.dumps({"workspaces": [{"id": ws, "title": "acme-be/server"},
+                                                  {"id": "99999999-1111-1111-1111-111111111111", "title": "GTM"}]})
+        with patch.object(module, "HOME", home), patch.object(module, "sh", fake_sh), \
+             patch.object(module, "orca_terminals", lambda: terms):
+            for target, expected in [("GTM", "GTM"), ("terminal title", "GTM"),
+                                     ("acme-be/server", "server"), (ws[:8], "server")]:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    who(target)
+                assert "SendMessage to: " + expected in out.getvalue(), out.getvalue()
+                if expected == "server":
+                    assert "SendMessage to: GTM" not in out.getvalue()
+        def mem_sh(*cmd, **kw):
+            if cmd[0] == "sysctl":
+                return 0, "used = 0M" if cmd[-1] == "vm.swapusage" else "1"
+            if cmd[0] == "top":
+                return 0, "11 1000M\n30 500M"
+            if cmd[0] == "ps":
+                if "-E" in cmd:
+                    return 0, "\n".join(env)
+                if cmd[-1] == "pid=,ppid=":
+                    return 0, "11 10\n30 1"
+                if cmd[-1] == "pid=,etime=,command=":
+                    return 0, "11 05:00 /x/claude/versions/2.1.334 --resume " + b + "\n30 05:00 /x/claude --resume " + c
+                return 0, "\n".join(rows)
+            return 0, ""
+        with patch.object(module, "HOME", home), patch.object(module, "sh", mem_sh), \
+             patch.object(module, "orca_terminals", lambda: terms), patch.object(module, "cmux_surfaces", lambda: {}), \
+             patch.object(module, "pid_cwd", lambda p: "/projects"), patch.object(module, "app_totals", lambda m: []), \
+             patch.object(module, "MEMFILE", home / "memory.txt"), patch.object(module, "MEMJSON", home / "memory.json"), \
+             patch.object(module, "MEMSTAMP", home / "stamp"), contextlib.redirect_stdout(io.StringIO()):
+            mem_watch()
+            report = json.loads((home / "memory.json").read_text())
+            entry = next(r for r in report["rows"] if r["pid"] == 11)
+            assert entry["job"] == a and entry["orca_folder"] == "Projects"
+            assert entry["orca_terminal"] == "term_live" and entry["ws_id"] is None
+            assert "Orca folder=Projects tab=GTM" in (home / "memory.txt").read_text()
+        data = {"terminals": [dict(terms["term_live"], worktreeId="repo::/projects", worktreePath="/projects")],
+                "visualLayouts": [{"root": {"tabs": [{"tabId": "tab-live", "title": "visual title",
+                    "panes": {"handle": "term_live", "title": "pane title"}}]}}]}
+        def fake_orca(*args):
+            return {"repos": [{"id": "repo", "displayName": "Folder"}]} if args[0] == "repo" else data
+        cache = home / "cache.json"
+        with patch.object(module, "ORCA_CACHE", cache), patch.object(module, "orca_json", fake_orca):
+            t = orca_terminals()["term_live"]
+            assert (t["folder"], t["tabTitle"]) == ("Folder", "visual title")
+        with patch.object(module, "ORCA_CACHE", cache), patch.object(module, "orca_json", lambda *a: {}):
+            assert not orca_terminals()["term_live"]["connected"]
+    with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_live", "CMUX_WORKSPACE_ID": ws}, clear=True):
+        assert prefer_orca()
+        with contextlib.redirect_stdout(io.StringIO()):
+            watch()  # returns before lock files, subprocesses, or signals
+    with patch.dict(os.environ, {}, clear=True), contextlib.redirect_stdout(io.StringIO()):
+        watch()
+    print("orca-selftest ok (ownership, waiting shell, dual-source who, memory report, labels, offline cache, watch no-op)")
+
+
+def stop_ws(ws_ids):
+    """cmux sidebar action (devclean://stop-ws via DevcleanBar): pause every session in these workspaces.
+    The right-click menu item is the confirmation, so no dialog."""
+    global YES
+    if any(w.startswith("term_") for w in ws_ids.split(",")):
+        print("Orca workspace pause skipped; automatic tab restore is not supported.")
+        return
+    YES = True
+    ids = sessions_in_workspaces([w for w in ws_ids.split(",") if w])
+    if not ids:
+        osa(f'display notification "{L("這些 workspace 裡沒有執行中的 session", "这些 workspace 里没有运行中的 session", "No running session in these workspaces")}" with title "devclean"')
+        return
+    stop_many(",".join(ids))
+
+
+CLOSE_QUEUE = HOME / ".cache/devclean-close-queue.json"
+
+
+def close_ws(ws_ids):
+    """cmux sidebar close button (devclean://close-ws via DevcleanBar). cmux refuses to close a workspace
+    with a running process unless forced, so: pause its sessions first (nothing is lost; they stay in the
+    paused list), forget their workspace (it is about to go, so reopening gives them a new one), then queue
+    the forced close for the watcher, which runs inside cmux; this process has no cmux socket access."""
+    import json
+    global YES
+    if any(w.startswith("term_") for w in ws_ids.split(",")):
+        print("Orca workspace close skipped; use Orca to close its tabs.")
+        return
+    YES = True
+    wss = [w for w in ws_ids.split(",") if w]
+    ids = sessions_in_workspaces(wss)
+    if ids:
+        stop_many(",".join(ids))
+    gone = {w.upper() for w in wss}
+    try:
+        paused = json.loads(PAUSED.read_text())
+    except (OSError, ValueError):
+        paused = {}
+    for e in paused.values():
+        if (e.get("ws_id") or "").upper() in gone:
+            e.pop("ws_id", None)
+    PAUSED.write_text(json.dumps(paused, ensure_ascii=False, indent=1))
+    try:
+        queue = json.loads(CLOSE_QUEUE.read_text())
+    except (OSError, ValueError):
+        queue = []
+    CLOSE_QUEUE.write_text(json.dumps(queue + [w for w in wss if w not in queue]))
+
+
+def drain_close_queue(cmux, log):
+    """Watcher side of close_ws: force-close the queued workspaces (their sessions are already paused)."""
+    import json
+    taken = CLOSE_QUEUE.with_suffix(".taking")
+    try:
+        os.replace(CLOSE_QUEUE, taken)  # atomic take: a close_ws racing us writes a fresh queue file
+        queue = json.loads(taken.read_text())
+    except (OSError, ValueError):
+        return
+    for ws in queue:
+        rc, out = sh(cmux, "close-workspace", "--force", "--workspace", ws)
+        log.write(time.strftime("%F %T") + f" close workspace {ws[:8]}: rc={rc} {out[:60]}\n")
+    taken.unlink(missing_ok=True)
+
+
+def new_workspace(name, cwd):
+    """Create a cmux workspace without focusing it; returns its UUID or None."""
+    import json
+    if prefer_orca():
+        return None  # no Orca watcher to restore a newly created shell; caller reports manual restore
+    cmux = shutil.which("cmux") or "/Applications/cmux.app/Contents/Resources/bin/cmux"
+    rc, out = sh(cmux, "--json", "--id-format", "both", "workspace", "create", "--name", name,
+                 "--cwd", cwd if cwd and os.path.isdir(cwd) else str(HOME), "--focus", "false")
+    try:
+        return json.loads(out).get("workspace_id") if rc == 0 else None
+    except ValueError:
+        return None
+
+
+def running_sessions():
+    """Ids of sessions running now: daemon jobs (hold rv/<job>.sock) and one-session panes (`claude --resume`)."""
+    ids = {l.rsplit("/", 1)[1][:-5] for l in sh("lsof", "-U", "-Fn")[1].splitlines()
+           if l.startswith("n") and "/rv/" in l and l.endswith(".sock")}
+    ids |= set(re.findall(r"(?<![\w.-])claude .*?--(?:resume|session-id)[ =]([0-9a-f-]{36})", sh("ps", "-axo", "command=")[1]))
+    return ids
+
+
+def prune_paused(paused):
+    """Drop entries whose session runs again (reopened by hand, e.g. `claude attach`). A stale entry made the
+    launcher hold that workspace at a shell. Entries younger than 60s are kept: their claude may still be exiting."""
+    import json
+    live = running_sessions()
+    stale = [j for j, e in paused.items() if j in live and
+             time.time() - time.mktime(time.strptime(e.get("at") or "1970-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")) > 60]
+    for j in stale:
+        paused.pop(j)
+    if stale:
+        PAUSED.write_text(json.dumps(paused, ensure_ascii=False, indent=1))
+    return paused
+
+
+def reopen_many(jobs):
+    """Panel action: select each paused session's workspace in turn; --watch reopens it there."""
+    import json
+    try:
+        paused = json.loads(PAUSED.read_text())
+    except (OSError, ValueError):
+        paused = {}
+    manual = []
+    for j in [j for j in jobs.split(",") if j in paused]:
+        if not paused[j].get("ws_id"):
+            # Paused while in no tab (a background agent, before 2026-11-07): give it a new workspace. Its
+            # terminal starts on first select, and the launcher then pops this entry and attaches/resumes it.
+            ws = new_workspace(paused[j].get("name") or j[:8], paused[j].get("cwd") or job_info(j)[2])
+            if not ws:
+                manual.append(paused[j]["name"])
+                continue
+            paused[j]["ws_id"] = ws
+            PAUSED.write_text(json.dumps(paused, ensure_ascii=False, indent=1))
+        jump(paused[j]["ws_id"])
+        time.sleep(8)  # ponytail: fixed gap so the watcher's restores don't overlap; agents-restore also locks
+    if manual:
+        osa(f'display notification "{L("沒有 cmux 分頁，請手動打開：", "没有 cmux 标签页，请手动打开：", "No cmux tab, open manually: ")}{"、".join(manual)}" with title "devclean"')
+
+
+def show(path):
+    """Open a text file in TextEdit and bring it to the front (plain `open -e` can stay behind cmux)."""
+    subprocess.run(["open", "-a", "TextEdit", str(path)])
+    osa('tell application "TextEdit" to activate')
+
+
+def plan_json():
+    """Dry run of the 03:00 rules as JSON for the panel; also cached for --free-deps and the next panel open."""
+    import json, contextlib, io
+    with contextlib.redirect_stdout(io.StringIO()):
+        dev_servers()
+        worktrees()
+        caches()
+    PLAN["decide"].sort(key=lambda w: -w["mb"])
+    PLAN["at"] = time.strftime("%F %T")
+    PLAN_FILE.write_text(json.dumps(PLAN, ensure_ascii=False))
+    print(json.dumps(PLAN, ensure_ascii=False))
+
+
+def free_deps():
+    """Delete node_modules/.next/.turbo inside kept worktrees. Code, commits and untracked data are untouched."""
+    import json
+    try:
+        plan = json.loads(PLAN_FILE.read_text())
+    except (OSError, ValueError):
+        return
+    _, out = sh("lsof", "-a", "-d", "cwd", "-Fn")  # skip worktrees a process is running in
+    cwds = [l[1:] for l in out.splitlines() if l.startswith("n")]
+    todo = []
+    for w in plan["decide"]:
+        wt = Path(w["path"])
+        if any(c == str(wt) or c.startswith(str(wt) + "/") for c in cwds):
+            continue
+        for d in w["deps"]:
+            p = wt / d["dir"]
+            # re-check at delete time: the cached plan may be stale
+            if p.is_dir() and not p.is_symlink() and sh("git", "-C", str(wt), "check-ignore", "-q", d["dir"])[0] == 0:
+                todo.append((p, d["mb"]))
+    if not todo:
+        osa(f'display notification "{L("沒有可以釋放的套件資料夾", "没有可以释放的依赖文件夹", "Nothing to free")}" with title "devclean"')
+        return
+    gbs = sum(mb for _, mb in todo) / 1024
+    n = len(todo)
+    ok_btn, cancel = L("釋放", "释放", "Free"), L("取消", "取消", "Cancel")
+    text = L(f"刪掉 {n} 個 node_modules / .next 資料夾（帳面 {gbs:.1f}G，實際釋放通常少很多）？\n\n程式碼、沒推的 commit、沒存的修改都不會動。之後回到這些 worktree，要先重跑 pnpm install。",
+             f"删除 {n} 个 node_modules / .next 文件夹（账面 {gbs:.1f}G，实际释放通常少很多）？\n\n代码、未推送的 commit、未保存的修改都不会动。之后回到这些 worktree，要先重新运行 pnpm install。",
+             f"Delete {n} node_modules / .next folders ({gbs:.1f}G apparent; the real gain is usually much smaller)?\n\nCode, unpushed commits and uncommitted changes are untouched. Run pnpm install before working in these worktrees again.")
+    r = subprocess.run(["osascript", "-e", f'display dialog "{text}" buttons {{"{cancel}", "{ok_btn}"}} default button "{cancel}" with title "devclean"'],
+                       capture_output=True, text=True)
+    if ok_btn not in r.stdout:
+        return
+    # du over-counts pnpm node_modules: on APFS pnpm clones files from its store, sharing disk blocks,
+    # so only the real change in free space says what was freed.
+    before = shutil.disk_usage(str(HOME)).free
+    for p, _ in todo:
+        shutil.rmtree(p, ignore_errors=True)
+    time.sleep(2)
+    freed = max(0, shutil.disk_usage(str(HOME)).free - before) / 1e9
+    osa(f'display notification "{L("實際釋放", "实际释放", "Actually freed")} {freed:.1f}G'
+        f'{L("（帳面", "（账面", " (apparent ")}{gbs:.1f}G{L("）", "）", ")")}" with title "devclean"')
+
+
+def preview():
+    log = HOME / "Library/Logs/devclean-preview.log"
+    osa('display notification "約 40 秒後開啟結果" with title "devclean 預覽清理中"')
+    with open(log, "w") as f:
+        subprocess.run([sys.executable, __file__], stdout=f, stderr=subprocess.STDOUT)
+    show(log)
+
+
+def tests_selftest():
+    old = "1-02:00:00"
+    rows = [f"11 {old} /usr/bin/python3 -m pytest -x tests", f"12 {old} /repo/.venv/bin/pytest tests/test_a.py",
+            f"13 {old} node /repo/node_modules/.bin/vitest run", f"14 {old} node --test test/",
+            f"15 59:00 /repo/.venv/bin/pytest", f"16 {old} claude -p run pytest now",
+            f"17 {old} /bin/zsh -c pytest -x", f"18 {old} node server.js --port 3000"]
+    assert test_runners(rows) == [11, 12, 13, 14], test_runners(rows)
+    print("tests-selftest ok")
+
+
+def config_selftest():
+    import contextlib, io, tempfile
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        # Missing file -> {} with no warning
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert load_config(d / "missing.json") == {}
+        assert err.getvalue() == "", err.getvalue()
+        # Invalid JSON -> one-line warning to stderr and {}
+        bad = d / "bad.json"
+        bad.write_text("{not valid json")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert load_config(bad) == {}
+        assert len(err.getvalue().strip().splitlines()) == 1, err.getvalue()
+        # Non-object JSON -> one-line warning and {}
+        arr = d / "arr.json"
+        arr.write_text("[1, 2, 3]")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert load_config(arr) == {}
+        assert len(err.getvalue().strip().splitlines()) == 1, err.getvalue()
+        # Valid JSON -> loaded dict
+        good = d / "good.json"
+        good.write_text(json.dumps({"projects_root": "~/code", "company_dirs": ["~/code/acme"]}))
+        assert load_config(good) == {"projects_root": "~/code", "company_dirs": ["~/code/acme"]}
+        # pane_wrapper in resume_cmd: disabled by default, applied when configured
+        pf = d / "panes"
+        pf.write_text("surf-1 single\n")
+        assert "acme-wrap" not in resume_cmd("sid-1", "surf-1", wrapper={})
+        assert resume_cmd("sid-1", "surf-1", wrapper={"panes_file": str(pf), "command": "/usr/local/bin/acme-wrap"}) == "/usr/local/bin/acme-wrap --resume sid-1"
+    print("config-selftest ok")
+
+
+def run_all_selftests():
+    suite = [
+        ("config", config_selftest),
+        ("orca", orca_selftest),
+        ("test-apps", test_apps_selftest),
+        ("tests", tests_selftest),
+        ("wt", wt_selftest),
+        ("target", target_selftest),
+        ("orphans", orphans_selftest),
+        ("title", transcript_title_selftest),
+        ("mem-advice", mem_advice_selftest),
+        ("build-burst", build_burst_selftest),
+        ("mut", mut_selftest),
+        ("test-guard", test_guard_selftest),
+    ]
+    passed = failed = 0
+    for name, fn in suite:
+        try:
+            fn()
+            passed += 1
+        except Exception as e:
+            failed += 1
+            print(f"{name}-selftest FAIL: {e}", file=sys.stderr)
+    print(f"selftest summary: {passed} passed, {failed} failed (total {passed + failed})")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        run_all_selftests()
+    for flag, fn in (("--jump", jump), ("--stop", stop_session), ("--show", show), ("--restart-dev", restart_dev), ("--kill-orphan", kill_orphan),
+                     ("--stop-many", stop_many), ("--reopen-many", reopen_many), ("--stop-ws", stop_ws), ("--close-ws", close_ws), ("--who", who),
+                     ("--agent-pause", lambda sid: agent_action("pause", sid)), ("--agent-resume", lambda sid: agent_action("resume", sid))):
+        if flag in sys.argv:
+            fn(sys.argv[sys.argv.index(flag) + 1])
+            sys.exit(0)
+    if "--plan-json" in sys.argv:
+        plan_json()
+        sys.exit(0)
+    if "--free-deps" in sys.argv:
+        free_deps()
+        sys.exit(0)
+    if "--panel-json" in sys.argv:
+        panel_json()
+        sys.exit(0)
+    if "--batch" in sys.argv:
+        batch()
+        sys.exit(0)
+    if "--watch" in sys.argv:
+        watch()
+        sys.exit(0)
+    if "--preview" in sys.argv:
+        preview()
+        sys.exit(0)
+    if "--cmux-snapshot" in sys.argv:
+        cmux_surfaces()
+        orca_terminals()
+        sys.exit(0)
+    if "--mem" in sys.argv:
+        import fcntl
+        mem_lock = open(HOME / ".cache/devclean-mem.lock", "w")
+        try:  # one --mem at a time: launchd, the panel and agents all start it, and runs piled up 3 deep under load
+            fcntl.flock(mem_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("devclean --mem: another run is in progress, skipping")
+            sys.exit(0)
+        try:
+            test_apps()
+        except Exception as e:
+            print(f"test-apps failed: {e}")
+        low_disk_targets()
+        mem_watch()
+        sys.exit(0)
+    if "--orca-selftest" in sys.argv:
+        orca_selftest(); sys.exit(0)
+    if "--test-apps-selftest" in sys.argv:
+        test_apps_selftest(); sys.exit(0)
+    if "--test-apps" in sys.argv:
+        test_apps(); sys.exit(0)
+    if "--tests-selftest" in sys.argv:
+        tests_selftest(); sys.exit(0)
+    if "--config-selftest" in sys.argv:
+        config_selftest(); sys.exit(0)
+    if "--codex-patch-reminder" in sys.argv:  # SessionStart hook: one line when the patch is gone, else silent
+        f = broker_patch_missing()
+        if f:
+            print(f"codex broker reminder: As of {time.strftime('%F %H:%M')}, tell the user "
+                  f"(one short line at the start of your first reply) that the Codex plugin's broker idle-exit patch "
+                  f"is missing in {short(f)} (a plugin update replaced it), so leaked brokers can pile up again. "
+                  f"Before re-applying ~/.claude/patches/codex-broker-idle-exit.patch, check whether upstream "
+                  f"openai/codex-plugin-cc#380 is fixed in that version.")
+        sys.exit(0)
+    if "--wt-selftest" in sys.argv:
+        wt_selftest(); sys.exit(0)
+    if "--target-selftest" in sys.argv:
+        target_selftest(); sys.exit(0)
+    if "--orphans-selftest" in sys.argv:
+        orphans_selftest(); sys.exit(0)
+    if "--title-selftest" in sys.argv:
+        sys.exit(transcript_title_selftest())
+    if "--mem-advice-selftest" in sys.argv:
+        sys.exit(mem_advice_selftest())
+    if "--trend" in sys.argv:
+        print("\n".join(trend_report(TREND.read_text().splitlines() if TREND.exists() else [])) or "no samples yet")
+        sys.exit(0)
+    if "--build-burst-selftest" in sys.argv:
+        sys.exit(build_burst_selftest())
+    if "--mut-selftest" in sys.argv:
+        mut_selftest(); sys.exit(0)
+    if "--test-guard-selftest" in sys.argv:
+        test_guard_selftest(); sys.exit(0)
+    if "--test-guard" in sys.argv:  # launchd test-guard job, every 5 min
+        test_guard(); sys.exit(0)
+    if "--tests" in sys.argv:  # cheap; the SessionStart hook runs it so a hung suite dies within one session start
+        test_runners()
+        orphan_helpers()
+        warn_broker_patch()
+        sys.exit(0)
+    if APPLY:
+        import fcntl
+        apply_lock = open(HOME / ".cache/devclean-apply.lock", "w")
+        try:  # 2026-12-15: three panel clicks started three --apply runs that crawled the same trees for 6+ min
+            fcntl.flock(apply_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("devclean --apply: another run is in progress, skipping")
+            sys.exit(0)
+    print(time.strftime("devclean %F %T"), "APPLY" if APPLY else "dry-run")
+    dev_servers()
+    test_runners()
+    orphan_helpers()
+    warn_broker_patch()
+    test_apps()
+    worktrees()
+    caches()
+    research()
+    if APPLY:
+        notify()
+        if "DEVCLEAN_LANG" not in os.environ:  # the 03:00 run; the panel sets it and re-checks on its own
+            # the panel showed "checked 11-08" for five weeks: nothing re-ran the dry run unless asked
+            subprocess.run([sys.executable, __file__, "--plan-json"], stdout=subprocess.DEVNULL)

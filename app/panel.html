@@ -1,0 +1,862 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>devclean</title>
+<style>
+/* Visual language: grey canvas, white cards, segmented tabs, indigo accent. */
+:root {
+  --bg: #f4f4f6; --card: #fff; --line: #e3e3e8; --fg: #1c1c21; --muted: #85858d; --faint: #b9b9c2;
+  --pill: #f1f1f4; --pill-hover: #e9e9ee; --seg-track: #e6e6eb;
+  --accent: #4f46e5; --accent-soft: #eeedfd; --accent-fg: #fff;
+  --green: #189a58; --green-soft: #e4f6ec; --amber: #b45309; --amber-soft: #fbf0df; --red: #d64545; --red-soft: #fbe9e9;
+  --bar: #c7c5f7;
+  --shadow: 0 1px 2px rgba(20,22,30,.06), 0 0 0 .5px rgba(20,22,30,.08);
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #1c1c1f; --card: #26262a; --line: #34343a; --fg: #ececf1; --muted: #9a9aa3; --faint: #5c5c64;
+    --pill: #2f2f34; --pill-hover: #38383e; --seg-track: #2f2f34;
+    --accent: #8b85ff; --accent-soft: #2e2c4d; --accent-fg: #fff;
+    --green: #4cc38a; --green-soft: #1f3529; --amber: #f0b95a; --amber-soft: #3b2f1c; --red: #f07070; --red-soft: #3d2324;
+    --bar: #4a4690;
+    --shadow: 0 0 0 .5px rgba(255,255,255,.08);
+  }
+}
+:root[data-theme="dark"] {
+    --bg: #1c1c1f; --card: #26262a; --line: #34343a; --fg: #ececf1; --muted: #9a9aa3; --faint: #5c5c64;
+    --pill: #2f2f34; --pill-hover: #38383e; --seg-track: #2f2f34;
+    --accent: #8b85ff; --accent-soft: #2e2c4d; --accent-fg: #fff;
+    --green: #4cc38a; --green-soft: #1f3529; --amber: #f0b95a; --amber-soft: #3b2f1c; --red: #f07070; --red-soft: #3d2324;
+    --bar: #4a4690;
+    --shadow: 0 0 0 .5px rgba(255,255,255,.08);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.4 var(--font); }
+body { width: 400px; height: 580px; display: flex; flex-direction: column; overflow: hidden; user-select: none; }
+/* Full mode (#paused): the same page in a resizable window, paused sessions only. */
+body.full { width: 100vw; height: 100vh; }
+body.full > .seg, body.full .tab:not(#tab-list) { display: none; }
+.search { display: flex; gap: 8px; margin: 2px 0 10px; }
+.search input { flex: 1; font: inherit; padding: 6px 10px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); color: var(--fg); outline: none; user-select: text; }
+.search input:focus { border-color: var(--accent); }
+button { font: inherit; color: inherit; border: 0; background: none; cursor: pointer; }
+
+header { display: flex; align-items: center; gap: 8px; padding: 14px 16px 10px; }
+header h1 { font-size: 14px; font-weight: 600; margin: 0; flex: 1; }
+header .logo { width: 20px; height: 20px; border-radius: 5px; flex: none; margin-right: -2px; }
+.icon-btn { width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center; color: var(--muted); }
+.icon-btn:hover { background: var(--pill-hover); color: var(--fg); }
+.icon-btn svg { width: 15px; height: 15px; }
+.busy [data-act="refresh"] svg { animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.seg { display: flex; margin: 0 16px 12px; padding: 2px; background: var(--seg-track); border-radius: 9px; }
+.seg button { flex: 1; padding: 5px 0; border-radius: 7px; color: var(--muted); font-weight: 500; }
+.seg button[aria-selected="true"] { background: var(--card); color: var(--fg); box-shadow: 0 1px 2px rgba(0,0,0,.14), 0 0 0 .5px rgba(0,0,0,.08); }
+
+main { flex: 1; overflow-y: auto; padding: 0 16px 12px; }
+.tab[hidden] { display: none; }
+h2 { font-size: 11px; font-weight: 600; letter-spacing: .06em; color: var(--muted); margin: 14px 2px 6px; display: flex; justify-content: space-between; }
+h2 small { font-weight: 500; letter-spacing: 0; }
+.card { background: var(--card); border-radius: 10px; box-shadow: var(--shadow); padding: 12px; margin-bottom: 8px; }
+.muted { color: var(--muted); }
+.mono { font-family: var(--mono); font-size: 12px; }
+
+.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.stat { background: var(--card); border-radius: 10px; box-shadow: var(--shadow); padding: 10px 12px; }
+.stat b { display: block; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.stat span { font-size: 11px; color: var(--muted); }
+.stat.warn b { color: var(--amber); }
+.stat.bad b { color: var(--red); }
+
+.app-row { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; padding: 6px 0; }
+.app-row + .app-row { border-top: 1px solid var(--line); }
+.app-row .bar { grid-column: 1 / -1; height: 4px; border-radius: 2px; background: var(--pill); overflow: hidden; }
+.app-row .bar i { display: block; height: 100%; background: var(--bar); border-radius: 2px; }
+.app-row .n { color: var(--muted); font-size: 11px; margin-left: 6px; }
+.num { font-variant-numeric: tabular-nums; font-weight: 500; }
+
+.list { background: var(--card); border-radius: 10px; box-shadow: var(--shadow); overflow: hidden; margin-bottom: 8px; }
+.item { display: grid; grid-template-columns: auto 1fr auto; gap: 0 10px; align-items: center; padding: 9px 12px; }
+.item + .item { border-top: 1px solid var(--line); }
+.item .title { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item .sub { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item .right { text-align: right; }
+.actions { display: flex; gap: 4px; justify-content: flex-end; margin-top: 3px; opacity: 0; transition: opacity .12s; }
+.item:hover .actions, .item:focus-within .actions { opacity: 1; }
+.chk { width: 15px; height: 15px; accent-color: var(--accent); margin: 0; }
+
+.badge { display: inline-block; font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 5px; vertical-align: 1px; margin-left: 4px; }
+.b-working { background: var(--green-soft); color: var(--green); }
+.chip { display: inline-block; font-size: 10px; font-weight: 600; padding: 0 5px; border-radius: 4px; margin-right: 4px; background: var(--bg); color: var(--muted); border: 1px solid var(--line); }
+.b-blocked, .b-hot { background: var(--amber-soft); color: var(--amber); }
+.card.hot { box-shadow: var(--shadow), inset 3px 0 0 var(--amber); }
+.card.hot .num { color: var(--amber); }
+.b-limited { background: var(--red-soft); color: var(--red); }
+.b-done, .b-stopped, .b-paused { background: var(--pill); color: var(--muted); }
+.b-sample { background: var(--accent-soft); color: var(--accent); }
+
+.dev-foot { display: flex; align-items: center; gap: 10px; font-size: 11px; }
+.dev-foot span { flex: 1; }
+.btn { white-space: nowrap; padding: 4px 9px; border-radius: 6px; background: var(--pill); font-size: 12px; font-weight: 500; }
+button:disabled { opacity: .45; cursor: default; }
+.btn:hover { background: var(--pill-hover); }
+.btn.primary { background: var(--accent); color: var(--accent-fg); }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn.danger { color: var(--red); }
+
+.more { display: block; width: 100%; padding: 8px; color: var(--accent); font-size: 12px; font-weight: 500; text-align: center; border-top: 1px solid var(--line); }
+
+.meter { height: 8px; border-radius: 4px; background: var(--pill); overflow: hidden; margin: 8px 0 6px; }
+.meter i { display: block; height: 100%; background: var(--accent); }
+.kv { display: flex; justify-content: space-between; font-size: 12px; }
+.row-btns { display: flex; gap: 8px; }
+.row-btns .btn { flex: 1; padding: 7px 0; }
+.empty { padding: 18px 12px; text-align: center; color: var(--muted); }
+.group { margin-bottom: 14px; }
+.group h3 { margin: 0 0 2px; font-size: 13px; font-weight: 600; }
+.group h3 b { font-weight: 600; color: var(--accent); }
+.group .todo { font-size: 12px; color: var(--muted); margin: 0 0 6px; }
+.group ul { margin: 0; padding: 0; list-style: none; }
+.group li { padding: 7px 12px; border-top: 1px solid var(--line); font-size: 12px; }
+.group li:first-child { border-top: 0; }
+.group .repo { padding: 6px 12px; font-size: 11px; color: var(--muted); background: var(--bg); }
+.group .why { color: var(--muted); font-size: 11px; }
+
+.batchbar { display: flex; align-items: center; gap: 8px; padding: 8px 16px; background: var(--card); border-top: 1px solid var(--line); }
+.batchbar[hidden], .batchbar [hidden] { display: none; }
+.group ul.card { padding: 0; }
+.batchbar span { flex: 1; font-weight: 500; }
+.batchbar span.hint { font-weight: 400; color: var(--muted); font-size: 12px; }
+
+footer { display: flex; align-items: center; justify-content: space-between; padding: 9px 16px; border-top: 1px solid var(--line); font-size: 11px; color: var(--muted); }
+footer button { color: var(--muted); font-size: 11px; }
+footer button:hover { color: var(--fg); }
+
+.toast { position: fixed; left: 50%; bottom: 46px; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 6px 12px; border-radius: 8px; font-size: 12px; opacity: 0; transition: opacity .15s; pointer-events: none; white-space: nowrap; }
+.toast.show { opacity: 1; }
+
+/* In-page confirm: native alerts always reserve an icon slot. */
+.ask-bg { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; background: rgba(0,0,0,.28); }
+.ask { width: min(320px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; background: var(--card); border-radius: 12px; padding: 16px; box-shadow: 0 10px 30px rgba(0,0,0,.25); }
+.ask h3 { margin: 0 0 6px; font-size: 14px; }
+.ask p { margin: 0 0 12px; font-size: 12px; color: var(--muted); white-space: pre-line; }
+.ask ul { margin: 0 0 14px; padding: 8px 10px; list-style: none; background: var(--bg); border-radius: 8px; font-size: 12px; max-height: 180px; overflow: auto; }
+.ask .row-btns .btn { padding: 6px 0; }
+.spin { display: inline-block; width: 11px; height: 11px; border-radius: 50%; border: 1.5px solid var(--faint); border-top-color: var(--accent);
+  animation: spin .8s linear infinite; vertical-align: -1px; margin-right: 6px; }
+.b-busy { background: var(--accent-soft); color: var(--accent); }
+.item.busy-row { opacity: .6; }
+.lang { display: flex; padding: 2px; background: var(--seg-track); border-radius: 7px; }
+.lang button { padding: 2px 7px; border-radius: 5px; font-size: 11px; color: var(--muted); font-weight: 500; }
+.lang button[aria-pressed="true"] { background: var(--card); color: var(--fg); box-shadow: 0 0 0 .5px rgba(0,0,0,.08); }
+
+.tip { display: inline-grid; place-items: center; width: 14px; height: 14px; border-radius: 50%; margin-left: 5px; vertical-align: 1px;
+  font: 600 9px/1 var(--font); color: var(--muted); border: 1px solid var(--faint); cursor: help; letter-spacing: 0; }
+.tip:hover, .tip:focus { color: var(--accent); border-color: var(--accent); outline: none; }
+#tipbox { position: fixed; z-index: 10; max-width: 280px; padding: 8px 10px; border-radius: 8px; background: var(--fg); color: var(--bg);
+  font-size: 12px; line-height: 1.45; pointer-events: none; opacity: 0; transition: opacity .1s; }
+#tipbox.show { opacity: 1; }
+
+.card.row { padding: 0; }
+details.row > summary, .row-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; list-style: none; cursor: pointer; }
+.row-head { cursor: default; }
+details.row > summary::-webkit-details-marker { display: none; }
+details.row > summary::before { content: ""; width: 6px; height: 6px; border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-45deg); transition: transform .12s; margin: 0 2px 0 1px; flex: none; }
+details.row[open] > summary::before { transform: rotate(45deg); }
+.row .t { flex: 1; font-weight: 500; min-width: 0; }
+.row .v { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; white-space: nowrap; }
+.row .body { border-top: 1px solid var(--line); }
+.row .line { padding: 7px 12px 7px 28px; font-size: 12px; border-top: 1px solid var(--line); }
+.row .line:first-child { border-top: 0; }
+.row .line .sub { color: var(--muted); font-size: 11px; }
+.row .foot { padding: 8px 12px; border-top: 1px solid var(--line); }
+details.repo > summary { display: flex; align-items: center; gap: 8px; padding: 7px 12px 7px 28px; font-size: 12px; cursor: pointer; list-style: none; border-top: 1px solid var(--line); }
+details.repo:first-child > summary { border-top: 0; }
+details.repo > summary::-webkit-details-marker { display: none; }
+details.repo > summary .t { flex: 1; font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+details.repo .line { padding-left: 40px; }
+.linkbtn { color: var(--accent); font-size: 11px; white-space: nowrap; }
+.h2-link { color: var(--accent); font-size: 11px; font-weight: 500; letter-spacing: 0; }
+</style>
+</head>
+<body>
+<header>
+  <!-- DevClean app icon (app/icon/devclean.svg) -->
+  <svg class="logo" viewBox="0 0 120 120" aria-hidden="true"><defs><linearGradient id="dc-bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2b3038"/><stop offset="1" stop-color="#0f1216"/></linearGradient></defs><rect width="120" height="120" fill="url(#dc-bg)"/><path d="M28 74a32 32 0 0 1 64 0" fill="none" stroke="#3a414b" stroke-width="9" stroke-linecap="round"/><path d="M28 74a32 32 0 0 1 46-28.8" fill="none" stroke="#7cf0b0" stroke-width="9" stroke-linecap="round"/><circle cx="60" cy="74" r="6" fill="#7cf0b0"/><path d="M60 74l14-20" stroke="#7cf0b0" stroke-width="5" stroke-linecap="round"/></svg>
+  <h1>devclean</h1>
+  <div class="lang" role="group" aria-label="Language">
+    <button data-lang="zh-Hant">繁</button><button data-lang="zh-Hans">简</button><button data-lang="en">EN</button>
+  </div>
+  <button class="icon-btn" data-i-title="refresh" data-act="refresh">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3"/></svg>
+  </button>
+</header>
+
+<nav class="seg" role="tablist">
+  <button role="tab" aria-selected="true" data-tab="mem" data-i="tab_mem"></button>
+  <button role="tab" aria-selected="false" data-tab="dev" data-i="tab_dev"></button>
+  <button role="tab" aria-selected="false" data-tab="disk" data-i="tab_disk"></button>
+</nav>
+
+<main>
+  <section class="tab" id="tab-mem">
+    <div class="stats" id="stats"></div>
+    <h2><span data-i="apps"></span></h2>
+    <div class="card" id="apps"></div>
+    <h2><span><span data-i="sessions_h"></span><span class="tip" tabindex="0" data-tip="tip_sessions">i</span></span><small><span id="sess-sum"></span> · <button class="h2-link" data-act="open-running" data-i="manage"></button></small></h2>
+    <div class="list" id="sessions"></div>
+    <h2><span><span data-i="paused_h"></span><span class="tip" tabindex="0" data-tip="tip_paused">i</span></span><small id="paused-sum"></small></h2>
+    <div class="list" id="paused"></div>
+    <div id="agents-sec" hidden>
+      <h2><span><span data-i="agents_h"></span><span class="tip" tabindex="0" data-tip="tip_agents">i</span></span><small id="agents-sum"></small></h2>
+      <div class="list" id="agents"></div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-list" hidden>
+    <nav class="seg" style="margin:0 0 10px" role="tablist" id="list-seg">
+      <button role="tab" data-list="running"></button><button role="tab" data-list="paused"></button>
+    </nav>
+    <div class="search">
+      <input id="q" type="search" data-i-ph="search_ph" autocomplete="off">
+      <button class="btn" data-act="select-shown" data-i="select_shown"></button>
+    </div>
+    <h2><span id="list-h"></span><small id="list-sum"></small></h2>
+    <div class="list" id="list-all"></div>
+  </section>
+
+  <section class="tab" id="tab-dev" hidden>
+    <h2><span><span data-i="dev_h"></span><span class="tip" tabindex="0" data-tip="tip_dev">i</span></span></h2>
+    <div id="devs"></div>
+    <div id="orphans-wrap"><h2><span><span data-i="orphan_h"></span><span class="tip" tabindex="0" data-tip="tip_orphan">i</span></span></h2>
+    <div id="orphans"></div></div>
+  </section>
+
+  <section class="tab" id="tab-disk" hidden>
+    <div class="card">
+      <div class="kv"><span data-i="disk_free"></span><span class="num" id="disk-free"></span></div>
+      <div class="meter"><i id="disk-meter"></i></div>
+    </div>
+    <h2><span data-i="clean_h"></span><small><span id="plan-at"></span> · <button class="h2-link" data-act="plan" id="plan-btn" data-i="recheck"></button></small></h2>
+    <div id="plan"></div>
+    <div id="research-row"></div>
+  </section>
+</main>
+
+<div class="batchbar" id="batchbar">
+  <span id="batch-count"></span>
+  <button class="btn" data-act="clear-sel" data-i="cancel"></button>
+  <button class="btn primary" id="batch-go"></button>
+</div>
+
+<footer>
+  <span id="updated"></span>
+  <button data-act="memfile" data-i="memfile"></button>
+</footer>
+<div class="toast" id="toast"></div>
+<div id="tipbox" role="tooltip"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const gb = (mb) => (mb < 1024 ? Math.round(mb) + "M" : (mb / 1024).toFixed(1) + "G");
+
+// ---------- strings: zh-Hant is the source; zh-Hans and en mirror every key ----------
+const STR = {
+  "zh-Hant": {
+    refresh: "重新整理", tab_mem: "記憶體", tab_dev: "Dev server", tab_disk: "磁碟",
+    swap: "swap", pressure: "記憶體壓力", sessions_n: (n) => `${n} 個 session`,
+    lvl1: "正常", lvl2: "偏高", lvl4: "吃緊",
+    tip_pressure: "macOS 自己的判斷，跟活動監視器的「記憶體壓力」圖同一個來源。只有三級：正常（綠）、偏高（黃，開始壓縮和使用 swap）、吃緊（紅）。swap 超過 8G 或壓力偏高時，數字變橘色並發通知。",
+    apps: "按 App 加總", procs: (n) => `${n} 個程序`,
+    sessions_h: "Claude sessions", sess_sum: (n, s) => `${n} 個 · 共 ${s}`,
+    tip_sessions: "滑鼠移到某一列，會出現「跳到」和「暫停」。暫停會保留對話，之後可以接回。",
+    agents_h: "其他 agent", agents_sum: (n, s) => `${n} 個 · 共 ${s}`, idle_for: (h) => `閒置 ${h} 小時`, keep: (w) => `保留：${w}`, agent_paused: "已暫停",
+    tip_agents: "Codex、Gemini 等其他 agent 的 session，由 nap 判斷能不能停。暫停後，接回指令會打在原分頁的提示字元上。",
+    no_ws: "不在任何終端機分頁", up: (t) => `開了 ${t}`, jump: "跳到", pause: "暫停", reopen: "接回",
+    st_working: "運行中", st_blocked: "等你回覆", st_limited: "額度用完", st_done: "已完成", st_stopped: "已停止", st_paused: "已暫停",
+    no_running: "沒有運行中的 session",
+    paused_h: "已暫停", paused_sum: (n) => `${n} 個`,
+    tip_paused: "在 cmux 切回它原本的 workspace，會自動接回。沒有分頁的要手動開。",
+    has_tab: "有 cmux 分頁", no_tab: "沒有分頁，要手動開", paused_at: (t) => `${t} 暫停`,
+    no_paused: "沒有暫停中的 session", running_h: "運行中", manage: "在視窗中管理", show_all: (n) => `顯示全部 ${n} 個（另開視窗）`,
+    search_ph: "搜尋名稱或資料夾…", select_shown: "全選結果", filter_sum: (h, n) => `${h} / ${n} 個`, count: (n) => `${n} 個`, no_match: "沒有符合的 session",
+    dev_h: "在跑的 dev server", over: "超標",
+    tip_dev: "列出 ~/Projects 底下所有在跑的 dev server。記憶體超過 4G，或 Turbopack 快取（.next/dev）超過 5G 的會標成「超標」並排在最前面。重啟一律要你按，會先確認。",
+    dev_from: (o) => `開自 ${o}`, unknown_owner: "不知道是誰", cache: (s) => `快取 ${s}`,
+    how_next: (c) => `方式：清掉 .next/dev，再 touch ${c} 讓 next dev 重開`, how_pm2: (n) => `方式：pm2 restart ${n}`,
+    orphan_h: "沒有主人的測試程序", orphan_why: "跑它的測試指令已經結束，結果沒人會收", end_btn: "結束", ending: "結束中…",
+    tip_orphan: "測試工具（vitest、jest 等）的工作程序，叫它出來的主程序已經不在了（常見原因：指令逾時被中斷）。它的結果沒人收，卻還在吃記憶體和 CPU，可以直接結束。結束前 devclean 會再確認一次它仍然是沒有主人的測試程序。",
+    ask_orphan: (r, m) => `結束這個 ${r} 程序（${m}）？`, ask_orphan_body: "它的測試指令已經結束，結果沒人會收。需要結果的話，重新跑一次測試就好。",
+    no_restart: "沒有安全的重啟方式，請回到開它的 session 重開", restart_btn: "清快取並重啟", no_dev: "目前沒有在跑的 dev server",
+    disk_free: "磁碟可用", clean_h: "清理", checked_at: (t) => `檢查於 ${t}`, recheck: "重新檢查", checking: "檢查中，約 1 分鐘…", cleaning: "清理中，完成後會重新檢查（幾分鐘）…", never_checked: "還沒檢查",
+    auto_h: "今晚 03:00 自動清", tip_auto: "照每天的清理規則，今晚會清掉這些。你不用做事；不想等可以現在就清。",
+    items: (n) => `${n} 項`, apply_now: "現在就清…", nothing_auto: "沒有東西要清",
+    deps_h: "套件資料夾", deps_v: (s) => `帳面 ${s}`, free_btn: "釋放…",
+    tip_deps: "「待備份 worktree」裡的 node_modules、.next，可以重新安裝。刪掉不會動到程式碼和 commit。pnpm 的檔案跟共用庫共用磁碟區塊，實際釋放通常遠小於帳面數字；刪完會通知實際釋放多少。之後回去要先跑 pnpm install。",
+    decide_h: "待備份 worktree", decide_v: (n) => `${n} 個`,
+    tip_decide: "裡面有還沒存或還沒推的工作，可能是唯一的一份，devclean 不會刪。按 repo 旁的「複製給 Claude」貼到 Claude：它會先整理每個分支在做什麼，等你點頭才備份。大小含 node_modules，是帳面數字，實際刪掉能釋放的通常少很多。",
+    copy: "複製給 Claude", copied: "已複製，貼到 Claude 就行", reveal: "在 Finder 打開",
+    why_dirty: "有沒 commit 的修改", why_orphan: "孤兒 worktree：git 已經不認得它，裡面可能還有工作", why_unpushed: (n) => `${n} 個 commit 沒推`, why_untracked: (f) => `沒進 git 的檔案：${f}`, idle: (d) => `${d} 天沒動`,
+    research_h: "調研暫存", tip_research: "Claude 調研時留下的大資料夾。不會被自動刪；要刪哪幾項，跟 Claude 說。",
+    in_use: "使用中", wrote_ago: (d) => `${d} 天前寫入`, none: "沒有",
+    batch_hint: "勾選左邊的方框，可以批量暫停或接回", selected: (n) => `已選 ${n} 個`, cancel: "取消",
+    ask_stop_one: (n) => `暫停「${n}」？`, ask_stop_many: (n) => `暫停這 ${n} 個 session？`, ask_stop_body: "對話會保留，之後可以接回。",
+    ask_apply: "現在就清理？", ask_apply_body: "只做「今晚 03:00 自動清」列出的項目。「待備份 worktree」和調研暫存都不會動。", ask_apply_ok: "清理",
+    pausing: "暫停中…", reopening: "接回中…", busy_stop: (n) => `正在暫停 ${n} 個 session…`, busy_reopen: (n) => `正在接回 ${n} 個 session…`,
+    batch_stop: "批量暫停", batch_reopen: "批量接回", batch_mixed: "只能同時選運行中或已暫停",
+    updated: (t) => `更新於 ${t}`, memfile: "完整記憶體清單", demo: (a) => `設計稿：${a}`,
+    a_pm2_stop: (a) => `停掉 dev server ${a.name}（開了 ${a.h} 小時）`, a_stop_pid: (a) => `停掉閒置的 dev server（開了 ${a.h} 小時）：${a.path}`,
+    a_pm2_stale: (n) => `清掉 PM2 裡 ${n.length} 筆失效紀錄：資料夾已經刪了，PM2 還記著它們（${n.join("、")}）`, a_rm_worktree: (a) => `刪掉 worktree ${a.path}（${a.d} 天沒動，沒有未存或未推的工作）`,
+    a_cache_prune: (a) => `清掉 ${a.tool} 沒在用的套件快取`, a_low_disk_cache: (a) => `清掉 ${a.tool} 的下載快取（磁碟不到 50G 才做）`,
+    a_next_cache: (a) => `刪掉 ${a.path}（14 天以上沒用的 build 快取）`,
+  },
+  "zh-Hans": {
+    refresh: "刷新", tab_mem: "内存", tab_dev: "Dev server", tab_disk: "磁盘",
+    swap: "swap", pressure: "内存压力", sessions_n: (n) => `${n} 个 session`,
+    lvl1: "正常", lvl2: "偏高", lvl4: "紧张",
+    tip_pressure: "macOS 自己的判断，和活动监视器的「内存压力」图同一个来源。只有三级：正常（绿）、偏高（黄，开始压缩和使用 swap）、紧张（红）。swap 超过 8G 或压力偏高时，数字变橙色并发通知。",
+    apps: "按 App 汇总", procs: (n) => `${n} 个进程`,
+    sessions_h: "Claude sessions", sess_sum: (n, s) => `${n} 个 · 共 ${s}`,
+    tip_sessions: "鼠标移到某一行，会出现「跳到」和「暂停」。暂停会保留对话，之后可以接回。",
+    agents_h: "其他 agent", agents_sum: (n, s) => `${n} 个 · 共 ${s}`, idle_for: (h) => `闲置 ${h} 小时`, keep: (w) => `保留：${w}`, agent_paused: "已暂停",
+    tip_agents: "Codex、Gemini 等其他 agent 的 session，由 nap 判断能不能停。暂停后，接回命令会打在原标签页的提示符上。",
+    no_ws: "不在任何终端标签页", up: (t) => `已运行 ${t}`, jump: "跳到", pause: "暂停", reopen: "接回",
+    st_working: "运行中", st_blocked: "等你回复", st_limited: "额度用完", st_done: "已完成", st_stopped: "已停止", st_paused: "已暂停",
+    no_running: "没有运行中的 session",
+    paused_h: "已暂停", paused_sum: (n) => `${n} 个`,
+    tip_paused: "在 cmux 切回它原来的 workspace，会自动接回。没有标签页的要手动打开。",
+    has_tab: "有 cmux 标签页", no_tab: "没有标签页，要手动打开", paused_at: (t) => `${t} 暂停`,
+    no_paused: "没有暂停中的 session", running_h: "运行中", manage: "在窗口中管理", show_all: (n) => `显示全部 ${n} 个（新窗口）`,
+    search_ph: "搜索名称或文件夹…", select_shown: "全选结果", filter_sum: (h, n) => `${h} / ${n} 个`, count: (n) => `${n} 个`, no_match: "没有符合的 session",
+    dev_h: "在跑的 dev server", over: "超标",
+    tip_dev: "列出 ~/Projects 下所有在跑的 dev server。内存超过 4G，或 Turbopack 缓存（.next/dev）超过 5G 的会标成「超标」并排在最前面。重启一律要你点，会先确认。",
+    dev_from: (o) => `由 ${o} 启动`, unknown_owner: "不知道是谁", cache: (s) => `缓存 ${s}`,
+    how_next: (c) => `方式：清掉 .next/dev，再 touch ${c} 让 next dev 重启`, how_pm2: (n) => `方式：pm2 restart ${n}`,
+    orphan_h: "没有主人的测试进程", orphan_why: "跑它的测试命令已经结束，结果没人会收", end_btn: "结束", ending: "结束中…",
+    tip_orphan: "测试工具（vitest、jest 等）的工作进程，叫它出来的主进程已经不在了（常见原因：命令超时被中断）。它的结果没人收，却还在占内存和 CPU，可以直接结束。结束前 devclean 会再确认一次它仍然是没有主人的测试进程。",
+    ask_orphan: (r, m) => `结束这个 ${r} 进程（${m}）？`, ask_orphan_body: "它的测试命令已经结束，结果没人会收。需要结果的话，重新跑一次测试就好。",
+    no_restart: "没有安全的重启方式，请回到启动它的 session 重启", restart_btn: "清缓存并重启", no_dev: "目前没有在跑的 dev server",
+    disk_free: "磁盘可用", clean_h: "清理", checked_at: (t) => `检查于 ${t}`, recheck: "重新检查", checking: "检查中，约 1 分钟…", cleaning: "清理中，完成后会重新检查（几分钟）…", never_checked: "还没检查",
+    auto_h: "今晚 03:00 自动清", tip_auto: "按每天的清理规则，今晚会清掉这些。你不用做事；不想等可以现在就清。",
+    items: (n) => `${n} 项`, apply_now: "现在就清…", nothing_auto: "没有要清的东西",
+    deps_h: "依赖文件夹", deps_v: (s) => `账面 ${s}`, free_btn: "释放…",
+    tip_deps: "「待备份 worktree」里的 node_modules、.next，可以重新安装。删除不会动到代码和 commit。pnpm 的文件和共享库共享磁盘块，实际释放通常远小于账面数字；删完会通知实际释放多少。之后回去要先运行 pnpm install。",
+    decide_h: "待备份 worktree", decide_v: (n) => `${n} 个`,
+    tip_decide: "里面有还没保存或还没推送的工作，可能是唯一的一份，devclean 不会删。点 repo 旁的「复制给 Claude」贴到 Claude：它会先整理每个分支在做什么，等你同意才备份。大小含 node_modules，是账面数字，实际删掉能释放的通常少很多。",
+    copy: "复制给 Claude", copied: "已复制，贴到 Claude 就行", reveal: "在 Finder 打开",
+    why_dirty: "有没 commit 的修改", why_orphan: "孤儿 worktree：git 已经不认识它，里面可能还有工作", why_unpushed: (n) => `${n} 个 commit 没推`, why_untracked: (f) => `没进 git 的文件：${f}`, idle: (d) => `${d} 天没动`,
+    research_h: "调研暂存", tip_research: "Claude 调研时留下的大文件夹。不会被自动删除；要删哪几项，跟 Claude 说。",
+    in_use: "使用中", wrote_ago: (d) => `${d} 天前写入`, none: "没有",
+    batch_hint: "勾选左边的方框，可以批量暂停或接回", selected: (n) => `已选 ${n} 个`, cancel: "取消",
+    ask_stop_one: (n) => `暂停「${n}」？`, ask_stop_many: (n) => `暂停这 ${n} 个 session？`, ask_stop_body: "对话会保留，之后可以接回。",
+    ask_apply: "现在就清理？", ask_apply_body: "只做「今晚 03:00 自动清」列出的项目。「待备份 worktree」和调研暂存都不会动。", ask_apply_ok: "清理",
+    pausing: "暂停中…", reopening: "接回中…", busy_stop: (n) => `正在暂停 ${n} 个 session…`, busy_reopen: (n) => `正在接回 ${n} 个 session…`,
+    batch_stop: "批量暂停", batch_reopen: "批量接回", batch_mixed: "只能同时选运行中或已暂停",
+    updated: (t) => `更新于 ${t}`, memfile: "完整内存清单", demo: (a) => `设计稿：${a}`,
+    a_pm2_stop: (a) => `停掉 dev server ${a.name}（已运行 ${a.h} 小时）`, a_stop_pid: (a) => `停掉闲置的 dev server（已运行 ${a.h} 小时）：${a.path}`,
+    a_pm2_stale: (n) => `清掉 PM2 里 ${n.length} 条失效记录：文件夹已经删了，PM2 还记着它们（${n.join("、")}）`, a_rm_worktree: (a) => `删除 worktree ${a.path}（${a.d} 天没动，没有未保存或未推送的工作）`,
+    a_cache_prune: (a) => `清掉 ${a.tool} 没在用的依赖缓存`, a_low_disk_cache: (a) => `清掉 ${a.tool} 的下载缓存（磁盘不到 50G 才做）`,
+    a_next_cache: (a) => `删除 ${a.path}（14 天以上没用的 build 缓存）`,
+  },
+  en: {
+    refresh: "Refresh", tab_mem: "Memory", tab_dev: "Dev servers", tab_disk: "Disk",
+    swap: "swap", pressure: "Pressure", sessions_n: (n) => `${n} sessions`,
+    lvl1: "Normal", lvl2: "Elevated", lvl4: "Critical",
+    tip_pressure: "macOS's own reading, the same source as Activity Monitor's Memory Pressure graph. Three levels: normal (green), elevated (yellow: compressing and swapping), critical (red). The number turns orange and you get a notification when swap passes 8G or pressure is elevated.",
+    apps: "By app", procs: (n) => `${n} processes`,
+    sessions_h: "Claude sessions", sess_sum: (n, s) => `${n} · ${s} total`,
+    tip_sessions: "Hover a row for Jump and Pause. Pausing keeps the conversation; you can reopen it later.",
+    agents_h: "Other agents", agents_sum: (n, s) => `${n} · ${s} total`, idle_for: (h) => `idle ${h}h`, keep: (w) => `keep: ${w}`, agent_paused: "paused",
+    tip_agents: "Codex, Gemini and other agents' sessions; nap decides which may stop. After a pause, the resume command waits at the tab's prompt.",
+    no_ws: "Not open in any terminal tab", up: (t) => `up ${t}`, jump: "Jump", pause: "Pause", reopen: "Reopen",
+    st_working: "Working", st_blocked: "Needs you", st_limited: "Limit hit", st_done: "Done", st_stopped: "Stopped", st_paused: "Paused",
+    no_running: "No running sessions",
+    paused_h: "Paused", paused_sum: (n) => `${n}`,
+    tip_paused: "Switch back to its cmux workspace and it reopens automatically. Sessions without a tab must be opened by hand.",
+    has_tab: "Has a cmux tab", no_tab: "No tab, open by hand", paused_at: (t) => `paused ${t}`,
+    no_paused: "No paused sessions", running_h: "Running", manage: "Manage in window", show_all: (n) => `Show all ${n} (new window)`,
+    search_ph: "Search name or folder…", select_shown: "Select results", filter_sum: (h, n) => `${h} / ${n}`, count: (n) => `${n}`, no_match: "No matching sessions",
+    dev_h: "Running dev servers", over: "Over limit",
+    tip_dev: "Every dev server running under ~/Projects. Ones over 4G of memory, or with a Turbopack cache (.next/dev) over 5G, are marked Over limit and listed first. Restarts only happen when you click, after a confirm.",
+    dev_from: (o) => `started by ${o}`, unknown_owner: "unknown", cache: (s) => `cache ${s}`,
+    how_next: (c) => `How: clear .next/dev, then touch ${c} so next dev restarts`, how_pm2: (n) => `How: pm2 restart ${n}`,
+    orphan_h: "Orphaned test workers", orphan_why: "Its test run already ended; nobody reads the result", end_btn: "End", ending: "Ending…",
+    tip_orphan: "Worker processes of a test runner (vitest, jest, …) whose main process is gone, often after a command timed out. Nobody reads their results, yet they keep using memory and CPU, so they can be ended. devclean re-checks that it is still an orphaned test worker before ending it.",
+    ask_orphan: (r, m) => `End this ${r} worker (${m})?`, ask_orphan_body: "Its test run already ended and nobody reads the result. Rerun the tests if you need them.",
+    no_restart: "No safe way to restart; restart it from the session that started it", restart_btn: "Clear cache & restart", no_dev: "No dev servers running",
+    disk_free: "Disk free", clean_h: "Cleanup", checked_at: (t) => `checked ${t}`, recheck: "Check again", checking: "Checking, about 1 minute…", cleaning: "Cleaning, then checking again (a few minutes)…", never_checked: "not checked yet",
+    auto_h: "Auto-clean tonight at 03:00", tip_auto: "The daily cleanup rules will remove these tonight. Nothing to do; clean now if you don't want to wait.",
+    items: (n) => `${n} items`, apply_now: "Clean now…", nothing_auto: "Nothing to clean",
+    deps_h: "Dependency folders", deps_v: (s) => `${s} apparent`, free_btn: "Free…",
+    tip_deps: "node_modules and .next inside “Needs backup” worktrees can be reinstalled. Deleting them leaves code and commits alone. pnpm files share disk blocks with its store, so the real gain is usually far below the apparent size; you get the real number afterwards. Run pnpm install before working there again.",
+    decide_h: "Needs backup", decide_v: (n) => `${n} worktrees`,
+    tip_decide: "These hold uncommitted or unpushed work that may exist only here, so devclean never deletes them. Use “Copy for Claude” next to a repo and paste it into Claude: it recaps each branch first and backs up only what you approve. Sizes include node_modules and are apparent; deleting usually frees much less.",
+    copy: "Copy for Claude", copied: "Copied. Paste it into Claude.", reveal: "Show in Finder",
+    why_dirty: "uncommitted changes", why_orphan: "orphan: git no longer knows it; may still hold work", why_unpushed: (n) => `${n} unpushed commit${n > 1 ? "s" : ""}`, why_untracked: (f) => `untracked: ${f}`, idle: (d) => `idle ${d}d`,
+    research_h: "Research scratch data", tip_research: "Large folders left by Claude research jobs. Never deleted automatically; tell Claude which ones to remove.",
+    in_use: "in use", wrote_ago: (d) => `last write ${d}d ago`, none: "None",
+    batch_hint: "Tick the boxes to pause or reopen in bulk", selected: (n) => `${n} selected`, cancel: "Cancel",
+    ask_stop_one: (n) => `Pause “${n}”?`, ask_stop_many: (n) => `Pause ${n} sessions?`, ask_stop_body: "Conversations are kept; you can reopen them later.",
+    ask_apply: "Clean now?", ask_apply_body: "Only the items under “Auto-clean tonight”. “Needs backup” worktrees and research data are left alone.", ask_apply_ok: "Clean",
+    pausing: "Pausing…", reopening: "Reopening…", busy_stop: (n) => `Pausing ${n} session${n > 1 ? "s" : ""}…`, busy_reopen: (n) => `Reopening ${n} session${n > 1 ? "s" : ""}…`,
+    batch_stop: "Pause selected", batch_reopen: "Reopen selected", batch_mixed: "Pick running or paused, not both",
+    updated: (t) => `updated ${t}`, memfile: "Full memory list", demo: (a) => `Preview: ${a}`,
+    a_pm2_stop: (a) => `Stop dev server ${a.name} (up ${a.h}h)`, a_stop_pid: (a) => `Stop idle dev server (up ${a.h}h): ${a.path}`,
+    a_pm2_stale: (n) => `Clear ${n.length} stale PM2 entr${n.length > 1 ? "ies" : "y"}: the folders are already deleted, PM2 still lists them (${n.join(", ")})`, a_rm_worktree: (a) => `Delete worktree ${a.path} (idle ${a.d}d, nothing unsaved or unpushed)`,
+    a_cache_prune: (a) => `Prune unused ${a.tool} packages`, a_low_disk_cache: (a) => `Clear the ${a.tool} download cache (only under 50G free)`,
+    a_next_cache: (a) => `Delete ${a.path} (build cache unused 14d+)`,
+  },
+};
+let LANG = "zh-Hant";
+const t = (k, ...a) => { const v = STR[LANG][k] ?? STR["zh-Hant"][k] ?? k; return typeof v === "function" ? v(...a) : v; };
+const tip = (k) => `<span class="tip" tabindex="0" data-tip="${k}">i</span>`;
+
+let DATA = null, PLAN = null, PLAN_BUSY = false, RESEARCH = [];
+const selected = new Map(); // job -> "running" | "paused"
+
+// Native bridge: the Swift host registers window.webkit.messageHandlers.devclean. Without it (a plain
+// browser), actions only show a toast, so this page doubles as its own design preview.
+function send(action, arg) {
+  const h = window.webkit?.messageHandlers?.devclean;
+  if (h) h.postMessage({ action, arg: arg ?? "" });
+  else toast(t("demo", `${action}${arg ? " " + String(arg).slice(0, 40) : ""}`));
+}
+// Confirm inside the page. Resolves true only on the OK button; Esc, Cancel and the backdrop cancel.
+function ask(title, body, items, okLabel) {
+  return new Promise((done) => {
+    const bg = document.createElement("div");
+    bg.className = "ask-bg";
+    bg.innerHTML = `<div class="ask" role="dialog" aria-modal="true"><h3>${esc(title)}</h3><p>${esc(body)}</p>
+      ${items.length ? `<ul>${items.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+      <div class="row-btns"><button class="btn" data-ask="0">${esc(t("cancel"))}</button><button class="btn primary" data-ask="1">${esc(okLabel)}</button></div></div>`;
+    const close = (ok) => { bg.remove(); document.removeEventListener("keydown", key, true); done(ok); };
+    const key = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(false); } };
+    bg.addEventListener("click", (e) => { e.stopPropagation(); const b = e.target.closest("[data-ask]"); if (b || e.target === bg) close(b?.dataset.ask === "1"); });
+    document.addEventListener("keydown", key, true);
+    document.body.append(bg);
+    bg.querySelector('[data-ask="0"]').focus();  // default to cancel
+  });
+}
+// A pause/reopen in flight: rows show a spinner and the batch bar says what is running, until the host
+// calls actionDone() (pausing a one-session pane waits for its claude to exit, up to ~10 s each).
+let BUSY = null;  // { act, jobs: Set }
+function startBusy(act, jobs) {
+  BUSY = { act, jobs: new Set(jobs) };
+  selected.clear();
+  clearTimeout(startBusy.t);
+  startBusy.t = setTimeout(() => window.actionDone(), 120000);  // never stay stuck if no callback comes
+  if (DATA) render(DATA);
+}
+window.actionDone = () => { clearTimeout(startBusy.t); BUSY = null; if (DATA) render(DATA); };
+// Where a session shows: an Orca or cmux chip, then folder / tab (Orca) or group / workspace (cmux).
+const where = (s) => s.orca_terminal ? `<span class="chip">Orca</span>${esc([s.orca_folder, s.workspace].filter(Boolean).join(" / "))}`
+  : s.workspace ? `<span class="chip">cmux</span>${esc([s.group, s.workspace].filter(Boolean).join(" / "))}` : t("no_ws");
+const busyBadge = (job) => BUSY?.jobs.has(job) ? `<span class="badge b-busy"><span class="spin"></span>${t(BUSY.act === "batch-reopen" ? "reopening" : "pausing")}</span>` : "";
+const nameOf = (job) => (DATA?.sessions.find((x) => x.job === job) || DATA?.paused.find((x) => x.job === job))?.name || job;
+
+function toast(msg) {
+  const el = $("#toast"); el.textContent = msg; el.classList.add("show");
+  clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove("show"), 1600);
+}
+
+// Re-render without collapsing whatever the user expanded.
+function keepOpen(el, html) {
+  const open = new Set([...el.querySelectorAll("details[open]")].map((d) => d.dataset.k));
+  el.innerHTML = html;
+  el.querySelectorAll("details[data-k]").forEach((d) => { if (open.has(d.dataset.k)) d.open = true; });
+}
+
+// Full mode (#running / #paused): the same page in a resizable window that manages sessions in bulk.
+const FULL = /^#(running|paused)$/.test(location.hash);
+let LIST = location.hash === "#paused" ? "paused" : "running";
+if (FULL) { document.body.classList.add("full"); $("#tab-list").hidden = false; $("#tab-mem").hidden = true; }
+function showList(kind) {  // also called by the Swift host when the window is already open
+  if (kind !== LIST) { selected.clear(); $("#q").value = ""; }
+  LIST = kind;
+  if (DATA) render(DATA);
+}
+const sortedPaused = () => [...(DATA?.paused || [])].sort((a, b) => (b.at || "").localeCompare(a.at || ""));
+const pausedRow = (p) => `
+    <div class="item ${BUSY?.jobs.has(p.job) ? "busy-row" : ""}">
+      <input type="checkbox" class="chk" data-job="${esc(p.job)}" data-kind="paused" ${selected.has(p.job) ? "checked" : ""} ${BUSY ? "disabled" : ""}>
+      <div style="min-width:0">
+        <div class="title">${esc(p.name)}${busyBadge(p.job)}</div>
+        <div class="sub">${t(p.ws_id ? "has_tab" : "no_tab")} · ${t("paused_at", esc((p.at || "").slice(5, 16)))}${FULL && p.cwd ? " · " + esc(p.cwd.replace(/^\/Users\/[^/]+/, "~")) : ""}</div>
+      </div>
+      <div class="right"><div class="actions" style="margin:0">
+        ${p.ws_id ? `<button class="btn" data-act="jump" data-arg="${esc(p.ws_id)}">${t("reopen")}</button>` : ""}
+      </div></div>
+    </div>`;
+
+const sessionRow = (s) => `
+    <div class="item ${BUSY?.jobs.has(s.job) ? "busy-row" : ""}">
+      <input type="checkbox" class="chk" data-job="${esc(s.job)}" data-kind="running" ${selected.has(s.job) ? "checked" : ""} ${BUSY ? "disabled" : ""}>
+      <div style="min-width:0">
+        <div class="title">${esc(s.name)}${busyBadge(s.job) || (s.single ? "" : `<span class="badge b-${esc(s.state)}">${t("st_" + s.state)}</span>`)}</div>
+        <div class="sub">${where(s)} · ${t("up", esc(s.up))}${FULL && s.cwd ? " · " + esc(s.cwd.replace(/^\/Users\/[^/]+/, "~")) : ""}</div>
+      </div>
+      <div class="right">
+        <div class="num">${s.mb}M</div>
+        <div class="actions">
+          ${s.ws_id ? `<button class="btn" data-act="jump" data-arg="${esc(s.ws_id)}">${t("jump")}</button>` : ""}
+          ${BUSY ? "" : `<button class="btn" data-act="stop" data-arg="${esc(s.job)}">${t("pause")}</button>`}
+        </div>
+      </div>
+    </div>`;
+
+const tilde = (p) => (p || "").replace(/^\/Users\/[^/]+/, "~");
+const agentRow = (a) => `
+    <div class="item ${BUSY?.jobs.has("agent:" + a.sid) ? "busy-row" : ""}">
+      <div style="min-width:0">
+        <div class="title">${esc(a.agent)}${busyBadge("agent:" + a.sid) || (a.state === "idle" ? "" : `<span class="badge b-working">${esc(a.state)}</span>`)}</div>
+        <div class="sub">${esc(a.where || tilde(a.cwd) || "-")}${a.idle_h != null ? " · " + t("idle_for", Math.round(a.idle_h)) : ""}${a.keep ? " · " + esc(t("keep", a.keep)) : ""}</div>
+      </div>
+      <div class="right"><div class="num">${a.mb}M</div><div class="actions">
+        ${BUSY || a.keep ? "" : `<button class="btn" data-act="agent-pause" data-arg="${esc(a.sid)}">${t("pause")}</button>`}
+      </div></div>
+    </div>`;
+const agentPausedRow = (a) => `
+    <div class="item ${BUSY?.jobs.has("agent:" + a.sid) ? "busy-row" : ""}">
+      <div style="min-width:0">
+        <div class="title">${esc(a.agent)}${busyBadge("agent:" + a.sid) || `<span class="badge b-paused">${t("agent_paused")}</span>`}</div>
+        <div class="sub">${esc(a.where || tilde(a.cwd) || "-")}${a.at ? " · " + esc(a.at.slice(5, 16)) : ""}</div>
+      </div>
+      <div class="right"><div class="actions">
+        ${BUSY ? "" : `<button class="btn" data-act="agent-resume" data-arg="${esc(a.sid)}">${t("reopen")}</button>`}
+      </div></div>
+    </div>`;
+
+function renderList() {
+  const q = $("#q").value.trim().toLowerCase();
+  const running = LIST === "running";
+  const all = running ? [...(DATA?.sessions || [])].sort((a, b) => b.mb - a.mb) : sortedPaused();
+  const hits = q ? all.filter((x) => `${x.name} ${x.cwd} ${x.job} ${x.group || ""} ${x.workspace || ""} ${x.orca_folder || ""}`.toLowerCase().includes(q)) : all;
+  document.querySelectorAll("[data-list]").forEach((b) => {
+    b.setAttribute("aria-selected", b.dataset.list === LIST);
+    b.textContent = `${t(b.dataset.list === "running" ? "running_h" : "paused_h")} ${(b.dataset.list === "running" ? DATA?.sessions : DATA?.paused)?.length ?? ""}`;
+  });
+  $("#list-h").textContent = t(running ? "running_h" : "paused_h");
+  $("#list-sum").textContent = q ? t("filter_sum", hits.length, all.length) : t("count", all.length);
+  $("#list-all").innerHTML = hits.map(running ? sessionRow : pausedRow).join("")
+    || `<div class="empty">${t(q ? "no_match" : running ? "no_running" : "no_paused")}</div>`;
+}
+
+function render(d) {
+  DATA = d;
+  // Drop ticks on sessions that ended or changed state since they were ticked; otherwise a batch
+  // action would act on jobs no longer shown (they showed up as bare job ids in the confirm dialog).
+  const live = new Map([...d.sessions.map((x) => [x.job, "running"]), ...d.paused.map((x) => [x.job, "paused"])]);
+  for (const [job, kind] of selected) if (live.get(job) !== kind) selected.delete(job);
+  const lvl = { 1: ["lvl1", ""], 2: ["lvl2", "warn"], 4: ["lvl4", "bad"] }[d.level] || ["?", ""];
+  const sessMb = d.sessions.reduce((a, s) => a + s.mb, 0);
+  $("#stats").innerHTML = `
+    <div class="stat ${d.hot ? "warn" : ""}"><b>${d.swap_gb}G</b><span>${t("swap")}</span></div>
+    <div class="stat ${lvl[1]}"><b>${t(lvl[0])}</b><span>${t("pressure")}${tip("tip_pressure")}</span></div>
+    <div class="stat"><b>${gb(sessMb)}</b><span>${t("sessions_n", d.sessions.length)}</span></div>`;
+
+  const top = d.apps.slice(0, 5), max = Math.max(1, ...top.map((a) => a.mb));
+  $("#apps").innerHTML = top.map((a) => `
+    <div class="app-row">
+      <div>${esc(a.app)}<span class="n">${t("procs", a.n)}</span></div><div class="num">${gb(a.mb)}</div>
+      <div class="bar"><i style="width:${(a.mb / max) * 100}%"></i></div>
+    </div>`).join("");
+
+  $("#sess-sum").textContent = t("sess_sum", d.sessions.length, gb(sessMb));
+  $("#sessions").innerHTML = d.sessions.length ? d.sessions.map(sessionRow).join("") : `<div class="empty">${t("no_running")}</div>`;
+
+
+  const ag = d.agents || [], agp = d.agents_paused || [];
+  $("#agents-sec").hidden = !ag.length && !agp.length;
+  $("#agents-sum").textContent = t("agents_sum", ag.length, gb(ag.reduce((x, a) => x + a.mb, 0)));
+  $("#agents").innerHTML = ag.map(agentRow).join("") + agp.map(agentPausedRow).join("");
+
+  const paused = sortedPaused();
+  $("#paused-sum").textContent = t("paused_sum", paused.length);
+  $("#paused").innerHTML = (paused.slice(0, 4).map(pausedRow).join("") || `<div class="empty">${t("no_paused")}</div>`)
+    + (paused.length > 4 ? `<button class="more" data-act="open-paused">${t("show_all", paused.length)}</button>` : "");
+  if (FULL) renderList();
+
+  const devs = [...d.dev].sort((a, b) => !!b.hot - !!a.hot);  // over-limit first; stable sort keeps memory order within each group
+  $("#devs").innerHTML = devs.length ? devs.map((v) => `
+    <div class="card${v.hot ? " hot" : ""}">
+      <div class="kv"><b>${esc(v.cwd.split("/").pop())}${v.hot ? `<span class="badge b-hot">${t("over")}</span>` : ""}${v.sample ? '<span class="badge b-sample">demo</span>' : ""}</b><span class="num">${gb(v.mb)}</span></div>
+      <div class="sub muted" style="margin:4px 0 8px">${t("dev_from", esc(v.owner || t("unknown_owner")))} · ${t("up", esc(v.up))}${v.cache_mb ? " · " + t("cache", gb(v.cache_mb)) : ""}</div>
+      <div class="dev-foot"><span class="muted">${v.restart ? t(v.restart === "pm2" ? "how_pm2" : "how_next", esc(v.restart_arg || "")) : t("no_restart")}</span>
+      ${v.restart ? `<button class="btn${v.hot ? " primary" : ""}" data-act="restart-dev" data-arg="${v.pid}">${t("restart_btn")}</button>` : ""}</div>
+    </div>`).join("") : `<div class="card empty">${t("no_dev")}</div>`;
+
+  const orphans = d.orphans || [];
+  $("#orphans-wrap").hidden = !orphans.length;  // the section appears only when there is something to end
+  $("#orphans").innerHTML = orphans.map((o) => `
+    <div class="card">
+      <div class="kv"><b>${esc(o.runner)} · ${esc((o.cwd || "").split("/").pop())}</b><span class="num">${gb(o.mb)}</span></div>
+      <div class="sub muted" style="margin:4px 0 8px">${t("up", esc(o.up))} · pid ${o.pid} · ${esc((o.cwd || "").replace(/^\/Users\/[^/]+/, "~"))}</div>
+      <div class="dev-foot"><span class="muted">${t("orphan_why")}</span>
+      ${BUSY?.jobs.has("pid:" + o.pid) ? `<span class="badge b-busy"><span class="spin"></span>${t("ending")}</span>`
+        : `<button class="btn primary" data-act="kill-orphan" data-arg="${o.pid}">${t("end_btn")}</button>`}</div>
+    </div>`).join("");
+  // a count on the tab, so an orphan is noticed without opening it
+  document.querySelector('[data-tab="dev"]').textContent = t("tab_dev") + (orphans.length ? ` · ${orphans.length}` : "");
+
+  const used = d.disk_total_gb - d.disk_free_gb;
+  $("#disk-free").textContent = `${d.disk_free_gb}G / ${d.disk_total_gb}G`;
+  $("#disk-meter").style.width = `${(used / d.disk_total_gb) * 100}%`;
+
+  // research lines: "  10.7G  /path  [last write 2d ago]  label" or "[IN USE now, do not delete]"
+  const rs = d.research.map((l) => {
+    const m = l.match(/^\s*([\d.]+)G\s+(\S+)\s+\[([^\]]+)\]\s*(.*)$/) || [null, "0", l, "", ""];
+    const days = (m[3].match(/(\d+)d/) || [])[1];
+    return { g: +m[1], full: m[2], path: m[2].replace(/^\/Users\/[^/]+/, "~"), inUse: /IN USE/.test(m[3]), raw: m[3], label: m[4],
+             st: /IN USE/.test(m[3]) ? t("in_use") : days ? t("wrote_ago", days) : "" };
+  });
+  RESEARCH = rs;
+  keepOpen($("#research-row"), `
+    <details class="card row" data-k="research"><summary><span class="t">${t("research_h")}${tip("tip_research")}</span>
+      <span class="v">${rs.length ? `${t("items", rs.length)} · ${rs.reduce((a, r) => a + r.g, 0).toFixed(1)}G` : t("none")}</span>
+      ${rs.length ? `<button class="linkbtn" data-act="copy-research">${t("copy")}</button>` : ""}</summary>
+      ${rs.length ? `<div class="body">${rs.map((r) => `<div class="line"><span class="mono">${esc(r.path)}</span>
+        <div class="sub">${r.g}G${r.st ? " · " + esc(r.st) : ""}</div></div>`).join("")}</div>` : ""}
+    </details>`);
+
+  $("#updated").textContent = t("updated", (d.at || "").slice(11, 16));
+  updateBatch();
+}
+
+// Agent-facing brief for research/scratch folders (English: it is a prompt, not UI copy).
+function researchBrief(rs) {
+  const list = rs.map((r) => `- ${r.full} | ${r.g}G | ${r.inUse ? "IN USE now: do not touch" : r.raw} | ${r.label || "-"}`).join("\n");
+  return `Review research/scratch folders that devclean flagged (devclean, ${DATA?.at || ""})
+
+These ${rs.length} folders (${rs.reduce((a, r) => a + r.g, 0).toFixed(1)}G total) were left by Claude research jobs or tools. devclean never deletes them on its own; I decide. I want to know what each one is and whether I still need it, then free the space from the ones I no longer need.
+
+Step 1 - recap, read-only. For each folder:
+- Find what produced it: for ~/.claude/jobs/<id>/tmp read ~/.claude/jobs/<id>/state.json (job name, cwd, state); for other folders look at file names, timestamps, and grep my projects for the path to find the script that writes it.
+- Say what is inside (a sentence, plus the largest few subfolders with sizes), when it was last written, and whether it can be rebuilt (by which command, and how long that takes) or is one-off data.
+- Check whether any project still reads it (grep for the path) and whether a process has it open (\`lsof +D <path>\`).
+- Read the first lines of candidate files: anything marked internal, confidential, or private, or that looks like credentials, is never copied, quoted, or summarized beyond its file name.
+Report one table: folder | size | made by | what it is | still used? | rebuildable? | proposed action (delete / keep / move somewhere / ask me).
+Change nothing in step 1. Wait for my reply.
+
+Step 2 - only for the folders I approve:
+- Never touch a folder that is IN USE or that a running process has open; tell me instead.
+- Record free space with \`df -k /\`, delete with \`rm -rf <path>\`, and report the real space freed from df before/after.
+- If I ask to keep part of a folder, move that part where I say before deleting the rest.
+
+Folders:
+
+${list}
+`;
+}
+
+// Agent-facing brief for the "decide" worktrees (English: it is a prompt, not UI copy).
+const STALE_DAYS = 50; // worktrees idle this long are deleted in step 3 once backed up
+function decideBrief(p, repo) {
+  const why = (w) => w.kind === "orphan" ? "ORPHAN: its .git file points to a deleted admin dir, so git worktree list does not show it"
+    : w.kind === "unpushed" ? `${w.unpushed} unpushed commit(s)`
+    : w.kind === "dirty" ? "uncommitted changes" + (w.unpushed ? ` + ${w.unpushed} unpushed commit(s)` : "")
+    : "untracked files: " + w.files.join(", ");
+  const ws = p.decide.filter((w) => w.repo === repo);
+  const days = ws.map((w) => w.idle);
+  const list = ws.map((w) =>
+    `- ${w.name} | branch \`${w.branch}\` | ${why(w)} | idle ${w.idle}d\n  path: ${w.path}`).join("\n");
+  return `Recap and back up stale git worktrees of ${repo} (devclean, ${p.at})
+
+These ${ws.length} worktrees of one repo have been idle for ${Math.min(...days)}-${Math.max(...days)} days. Each holds work that exists only on this machine: unpushed commits, uncommitted changes, or untracked files. The branches are probably outdated. I want to (1) know what each one is, (2) get its work onto GitHub WITHOUT triggering CI or deploys, and (3) then delete the local worktrees idle ${STALE_DAYS}+ days, so nothing is lost and the disk is clean.
+
+Step 1 - recap, read-only. For each worktree:
+- \`git -C <path> log --oneline HEAD --not --remotes\`, \`git -C <path> status --short\`, \`git -C <path> status --short --ignored\` (ignored files are lost on delete too), and a glance at the diff.
+- Already landed? Check both the default branch (squash merge, cherry-pick, superseded) and origin/<same branch>: run \`git -C <path> cherry -v origin/<branch> HEAD\`; if every line starts with \`-\`, the commits are already on the remote branch (often after an upstream rebase) and there is nothing to back up. A branch that is ahead AND behind its remote is normal here; never rebase it.
+- Sort every uncommitted, untracked, or ignored file into one of three kinds:
+  - **git**: source, docs, small text that belongs in the repo.
+  - **note**: should not go to GitHub but can be rebuilt: over ~5 MB, generated data, caches, logs, runtime state, build output. It gets a written record instead (step 2).
+  - **keep**: cannot be rebuilt and must not go to GitHub: secrets, one-off hand-made data, and any file whose header or name says internal, confidential, private, or "do not commit". Read the first lines of every candidate file to check for such markers. These need a home outside git before the worktree can go.
+- ORPHAN worktrees: git commands inside them fail. Try \`git -C <repo> worktree repair <path>\` first; if git still cannot read it, compare its files with the repo by hand, and ask me before doing anything else with it.
+Report one table: worktree | branch | what the work is (one line) | already landed? | files (git / note / keep) | proposed action (back up / nothing to back up / ask me).
+Change nothing in step 1. Wait for my reply.
+
+Step 2 - back up, only for the worktrees I approve. Back up with an annotated TAG, not a branch push: pushing a branch can trigger deploys that ignore \`[skip ci]\` (for example the Vercel GitHub integration builds every branch push), while a tag push triggers neither Vercel nor branch-push workflows.
+- **git** files and uncommitted changes: commit them on the branch as \`wip: <summary>\`. Never commit a change the code itself marks as temporary or do-not-commit; list it for me instead.
+- **note** files: do not commit them. Commit \`docs/backup-notes/<worktree>.md\` on that branch, recording for each file: path, size, what it is, the exact script or command that produced it (with inputs, env vars by name only, and the commit it ran at), and the steps to reproduce it. If you cannot find how a file was made, it is a **keep** file, not a note.
+- **keep** files: do not commit them, and do not name, describe, or quote them in any commit, note, or tag message. Ask me where to move them outside the repo, and move them only after I answer.
+- Tag: \`git tag -a backup/<branch> -m "<what the work is, why it stopped, related PR if any; restore with: git switch -c <branch> backup/<branch>>"\`, then \`git push origin backup/<branch>\`. If that tag name exists, add a date suffix.
+- Before pushing tags, check for CI that runs on tags (\`on: push: tags\`, \`create\`, or a deploy hook on tags). If found, tell me and wait.
+- Make the tags findable by future agents: add a row (tag, branch, one-line summary) to a tag table in an instruction file that is loaded inside worktrees. A gitignored CLAUDE.md is not present in worktrees, so use the nearest tracked one or the parent directory's CLAUDE.md, and tell me which file you used.
+- Push the branch itself only if I ask. Do not rebase, merge, force-push, open PRs, or delete anything in this step.
+
+Step 3 - delete, only after step 2 is done:
+- A worktree may go only if it has been idle ${STALE_DAYS}+ days AND its commits are on origin (as a pushed backup tag, the remote branch, or the default branch) AND every leftover file is either recorded in a pushed backup note or already moved out (keep files). Worktrees whose work already landed count as done.
+- List the worktrees you will delete, with the evidence for each, and wait for my "yes". Deleting cannot be undone.
+- Ask me to close any Finder windows showing these folders first: Finder keeps writing .DS_Store and makes the delete fail.
+- Record free space with \`df -k /\` before deleting.
+- Delete with \`git worktree remove <path>\` (no \`--force\`; if it refuses because of changes, stop and show me why). If it fails with "Directory not empty", check that the admin dir under \`.git/worktrees/\` is gone (git removes it even when the folder delete fails), then retry \`rm -rf <path>\` up to 5 times. Finish with \`git worktree prune\`. Keep the local branches: they cost nothing.
+- Report what was deleted, the real space freed from \`df\` before/after (du over-counts pnpm node_modules), and what was kept and why.
+
+Worktrees (repo: ${repo}):
+
+${list}
+`;
+}
+
+
+// Disk tab: dry run of the 03:00 rules as three rows, each with one action. null = check in progress.
+function renderPlan(p) {
+  if (p === null) PLAN_BUSY = true; else if (p === "clean") PLAN_BUSY = "clean"; else if (p) { PLAN_BUSY = false; PLAN = p; }
+  $("#plan-btn").disabled = PLAN_BUSY;
+  $("#plan-at").textContent = PLAN_BUSY ? t(PLAN_BUSY === "clean" ? "cleaning" : "checking") : PLAN ? t("checked_at", (PLAN.at || "").slice(5, 16)) : t("never_checked");
+  if (!PLAN) { $("#plan").innerHTML = ""; return; }
+  const P = PLAN;
+  const why = (w) => w.kind === "orphan" ? t("why_orphan") : w.kind === "dirty" ? t("why_dirty") : w.kind === "unpushed" ? t("why_unpushed", w.unpushed) : t("why_untracked", w.files.map((f) => f.split("/").pop()).join(", "));
+  // PM2 entries whose folder is gone: one line, so it reads as "clear stale records", not "delete folders".
+  const stale = P.auto.filter((a) => a.k === "pm2_delete").map((a) => a.a.name);
+  const auto = (stale.length ? [t("a_pm2_stale", stale)] : []).concat(P.auto.filter((a) => a.k !== "pm2_delete")
+    .map((a) => typeof a === "string" ? a : a.k === "raw" ? a.a.t : t("a_" + a.k, a.a)));
+  const depMb = P.decide.reduce((x, w) => x + w.deps.reduce((y, d) => y + d.mb, 0), 0);
+  const repos = {};
+  P.decide.forEach((w) => (repos[w.repo] ||= []).push(w));
+  keepOpen($("#plan"), `
+    <details class="card row" data-k="auto"><summary><span class="t">${t("auto_h")}${tip("tip_auto")}</span><span class="v">${auto.length ? t("items", auto.length) : t("none")}</span></summary>
+      <div class="body">${auto.length ? auto.map((a) => `<div class="line">${esc(a)}</div>`).join("") + `<div class="foot"><button class="btn" data-act="apply" ${PLAN_BUSY ? "disabled" : ""}>${t("apply_now")}</button></div>`
+        : `<div class="line muted">${t("nothing_auto")}</div>`}</div>
+    </details>
+    ${depMb ? `<div class="card row"><div class="row-head"><span class="t">${t("deps_h")}${tip("tip_deps")}</span><span class="v">${t("deps_v", gb(depMb))}</span>
+      <button class="btn" data-act="free-deps">${t("free_btn")}</button></div></div>` : ""}
+    <details class="card row" data-k="decide"><summary><span class="t">${t("decide_h")}${tip("tip_decide")}</span><span class="v">${P.decide.length ? t("decide_v", P.decide.length) + " · " + gb(P.decide.reduce((x, w) => x + w.mb, 0)) : t("none")}</span></summary>
+      ${P.decide.length ? `<div class="body">${Object.entries(repos).map(([repo, ws]) => `
+        <details class="repo" data-k="repo:${esc(repo)}"><summary><span class="t">${esc(repo)}</span><span class="v">${t("count", ws.length)} · ${gb(ws.reduce((x, w) => x + w.mb, 0))}</span>
+          <button class="linkbtn" data-act="copy-decide" data-arg="${esc(repo)}">${t("copy")}</button></summary>
+          ${ws.map((w) => `<div class="line"><b>${esc(w.name)}</b> <button class="linkbtn" data-act="reveal" data-arg="${esc(w.path)}" style="float:right">${t("reveal")}</button>
+            <div class="sub">${gb(w.mb)} · ${t("idle", w.idle)} · ${esc(why(w))}</div></div>`).join("")}
+        </details>`).join("")}</div>` : ""}
+    </details>`);
+}
+
+function updateBatch() {
+  const kinds = new Set(selected.values());
+  const none = selected.size === 0;
+  const count = $("#batch-count");
+  if (BUSY) {
+    count.className = "";
+    count.innerHTML = `<span class="spin"></span>${esc(t(BUSY.act === "batch-reopen" ? "busy_reopen" : "busy_stop", BUSY.jobs.size))}`;
+    document.querySelector('[data-act="clear-sel"]').hidden = true;
+    $("#batch-go").hidden = true;
+    return;
+  }
+  count.className = none ? "hint" : "";
+  count.textContent = none ? t("batch_hint") : t("selected", selected.size);
+  document.querySelector('[data-act="clear-sel"]').hidden = none;
+  const go = $("#batch-go");
+  go.hidden = none;
+  go.textContent = kinds.size > 1 ? t("batch_mixed") : kinds.has("paused") ? t("batch_reopen") : t("batch_stop");
+  go.disabled = kinds.size > 1;
+  go.style.opacity = kinds.size > 1 ? .5 : 1;
+}
+
+// Language: the Swift host remembers it and calls setLang(code, true) on load; a click here tells the host.
+function setLang(code, fromHost) {
+  if (!STR[code]) return;
+  LANG = code;
+  hideTip();
+  document.documentElement.lang = code;
+  document.querySelectorAll("[data-lang]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.lang === code));
+  document.querySelectorAll("[data-i]").forEach((el) => (el.textContent = t(el.dataset.i)));
+  document.querySelectorAll("[data-i-ph]").forEach((el) => (el.placeholder = t(el.dataset.iPh)));
+  document.querySelectorAll("[data-i-title]").forEach((el) => (el.title = t(el.dataset.iTitle)));
+  if (DATA) render(DATA);  // also re-adds the orphan count to the Dev tab label
+  renderPlan();
+  if (!fromHost) send("lang", code);
+}
+
+// Tooltips: one floating box, placed under the icon and kept inside the window.
+const tipbox = $("#tipbox");
+function showTip(el) {
+  tipbox.textContent = t(el.dataset.tip);
+  tipbox.classList.add("show");
+  const r = el.getBoundingClientRect(), w = tipbox.offsetWidth, h = tipbox.offsetHeight;
+  tipbox.style.left = Math.max(8, Math.min(r.left + r.width / 2 - w / 2, innerWidth - w - 8)) + "px";
+  tipbox.style.top = (r.bottom + 6 + h > innerHeight - 8 ? r.top - h - 6 : r.bottom + 6) + "px";
+}
+const hideTip = () => tipbox.classList.remove("show");
+document.addEventListener("mouseover", (e) => { const el = e.target.closest(".tip"); el ? showTip(el) : hideTip(); });
+document.addEventListener("focusin", (e) => { const el = e.target.closest(".tip"); el ? showTip(el) : hideTip(); });
+document.addEventListener("focusout", hideTip);
+document.querySelector("main").addEventListener("scroll", hideTip);
+
+document.addEventListener("click", (e) => {
+  const lk = e.target.closest("[data-list]");
+  if (lk) { showList(lk.dataset.list); return; }
+  const lang = e.target.closest("[data-lang]");
+  hideTip();
+  if (lang) { setLang(lang.dataset.lang); return; }
+  const tab = e.target.closest("[data-tab]");
+  if (tab) {
+    document.querySelectorAll("[data-tab]").forEach((b) => b.setAttribute("aria-selected", b === tab));
+    document.querySelectorAll(".tab").forEach((s) => (s.hidden = s.id !== "tab-" + tab.dataset.tab));
+    $("#batchbar").hidden = tab.dataset.tab !== "mem";
+    return;
+  }
+  if (e.target.closest(".tip")) { e.preventDefault(); return; } // an info icon inside <summary> must not toggle it
+  const b = e.target.closest("[data-act]");
+  if (!b) return;
+  if (b.closest("summary")) e.preventDefault(); // buttons inside a row header act, not expand
+  const act = b.dataset.act;
+  if (act === "select-shown") {
+    $("#list-all").querySelectorAll(".chk").forEach((c) => { c.checked = true; selected.set(c.dataset.job, c.dataset.kind); });
+    updateBatch(); return;
+  }
+  if (act === "clear-sel") { selected.clear(); render(DATA); return; }
+  if (act === "stop") {
+    ask(t("ask_stop_one", nameOf(b.dataset.arg)), t("ask_stop_body"), [], t("pause"))
+      .then((ok) => { if (ok) { startBusy("stop", [b.dataset.arg]); send("stop", b.dataset.arg); } });
+    return;
+  }
+  if (act === "agent-pause" || act === "agent-resume") {
+    const a = [...(DATA?.agents || []), ...(DATA?.agents_paused || [])].find((x) => x.sid === b.dataset.arg);
+    const go = () => { startBusy(act === "agent-pause" ? "stop" : "batch-reopen", ["agent:" + b.dataset.arg]); send(act, b.dataset.arg); };
+    if (act === "agent-resume") { go(); return; }
+    ask(t("ask_stop_one", a ? `${a.agent} ${a.where || tilde(a.cwd)}` : b.dataset.arg), t("ask_stop_body"), [], t("pause")).then((ok) => ok && go());
+    return;
+  }
+  if (act === "kill-orphan") {
+    const o = (DATA?.orphans || []).find((x) => String(x.pid) === b.dataset.arg);
+    ask(t("ask_orphan", o ? o.runner : "", o ? gb(o.mb) : ""), t("ask_orphan_body"), [], t("end_btn"))
+      .then((ok) => { if (ok) { startBusy("kill-orphan", ["pid:" + b.dataset.arg]); send("kill-orphan", b.dataset.arg); } });
+    return;
+  }
+  if (act === "apply") {
+    ask(t("ask_apply"), t("ask_apply_body"), [], t("ask_apply_ok")).then((ok) => { if (ok) { renderPlan("clean"); send("apply"); } });
+    return;
+  }
+  if (act === "copy-research") { send("copy", researchBrief(RESEARCH)); toast(t("copied")); return; }
+  if (act === "copy-decide") { send("copy", decideBrief(PLAN, b.dataset.arg)); toast(t("copied")); return; }
+  send(act, b.dataset.arg);
+});
+$("#q").addEventListener("input", renderList);
+document.addEventListener("change", (e) => {
+  const c = e.target.closest(".chk");
+  if (!c) return;
+  c.checked ? selected.set(c.dataset.job, c.dataset.kind) : selected.delete(c.dataset.job);
+  updateBatch();
+});
+$("#batch-go").addEventListener("click", () => {
+  const kind = [...new Set(selected.values())][0];
+  const jobs = [...selected.keys()];
+  if (kind === "paused") { startBusy("batch-reopen", jobs); send("batch-reopen", jobs.join(",")); return; }
+  ask(t("ask_stop_many", jobs.length), t("ask_stop_body"), jobs.map(nameOf), t("pause"))
+    .then((ok) => { if (ok) { startBusy("batch-stop", jobs); send("batch-stop", jobs.join(",")); } });
+});
+
+window.render = render; // the Swift host calls render(json) after each refresh
+window.setBusy = (on) => document.body.classList.toggle("busy", !!on);
+setLang(LANG, true);
+if (window.SAMPLE) render(window.SAMPLE);
+</script>
+<script src="sample-data.js" onload="window.SAMPLE && render(window.SAMPLE)" onerror=""></script>
+</body>
+</html>

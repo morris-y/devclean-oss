@@ -1,0 +1,112 @@
+#!/bin/zsh
+# Reopen, after a cmux restart, the agent-view session this terminal showed when cmux quit.
+# claude-launcher.sh calls:
+#   target=$(agents-restore lookup)        # before `claude agents` starts and overwrites the title
+#   agents-restore open "$target" &!       # then drives the agent view: ctrl+f, name, enter
+# Every keystroke is sent only after the screen shows the expected state; any mismatch stops it,
+# leaving the plain agent view (a wrong key there can create or message a session).
+log="$HOME/.cache/agents-restore.log"
+say() { print -r -- "$(date '+%F %T') [${CMUX_WORKSPACE_ID:0:8}] $*" >> "$log"; }
+
+case "$1" in
+lookup)
+  [ -n "${CMUX_WORKSPACE_ID:-}" ] || exit 0
+  # The saved title of this terminal = the session name it was attached to ("claude agents" otherwise).
+  /usr/bin/python3 -I - <<'EOF'
+import glob, json, os, re, subprocess, time
+wid, sid = os.environ.get("CMUX_WORKSPACE_ID", ""), os.environ.get("CMUX_SURFACE_ID", "")
+# Read the snapshot cmux wrote when it quit (newest session-history file older than this cmux
+# process), not the live session file: cmux rewrites that while restoring, and terminals start
+# lazily when their workspace is first opened, so the live title may already be gone.
+try:
+    ps = subprocess.run(["ps", "-axo", "lstart=,comm="], capture_output=True, text=True).stdout
+    line = next(l for l in ps.splitlines() if l.rstrip().endswith("/Contents/MacOS/cmux"))
+    started = time.mktime(time.strptime(" ".join(line.split()[:5]), "%a %d %b %H:%M:%S %Y"))
+    snaps = [f for f in glob.glob(os.path.expanduser("~/Library/Application Support/cmux/session-history/*.json"))
+             if os.path.getmtime(f) < started]
+    p = max(snaps, key=os.path.getmtime)
+    d = json.load(open(p))
+except Exception:
+    raise SystemExit(0)
+# Restore each terminal once per cmux launch; a later respawn of the same terminal gets the plain view.
+done = os.path.expanduser("~/.cache/agents-restore.done")
+key = f"{os.path.basename(p)} {sid}"
+try:
+    if key in open(done).read().splitlines():
+        raise SystemExit(0)
+except FileNotFoundError:
+    pass
+for w in d.get("windows", []):
+    for ws in w.get("tabManager", {}).get("workspaces", []):
+        if ws.get("workspaceId") != wid:
+            continue
+        # Only this terminal's own saved record: a brand-new split in the same workspace has none
+        # and must get the plain agent view, not a copy of its neighbour's session.
+        title, found = "", False
+        for pn in ws.get("panels", []):
+            if sid and sid in (pn.get("id"), pn.get("stableSurfaceId")):
+                title, found = pn.get("title") or "", True
+        # Claude prefixes a spinner glyph while working, e.g. "✳ pr".
+        title = re.sub(r"^[^\w\[]+", "", title).strip()
+        # cmux can pin a terminal's title to a placeholder ("[1000010038] Claude Code"); the workspace
+        # name is then the only record of the session. Use it only for a workspace's sole terminal,
+        # so two terminals in one workspace never both open the same session.
+        if re.fullmatch(r"(\[\d+\] )?Claude Code", title):
+            terms = [pn for pn in ws.get("panels", []) if pn.get("type") == "terminal"]
+            title = (ws.get("customTitle") or "").strip() if found and len(terms) == 1 else ""
+        # A session paused with devclean stays paused across a cmux restart (devclean --watch reopens it
+        # when you select its workspace).
+        try:
+            paused = json.load(open(os.path.expanduser("~/.cache/devclean-paused.json")))
+            if title.lower() in {(e.get("name") or "").lower() for e in paused.values()}:
+                title = ""
+        except (OSError, ValueError):
+            pass
+        if title:
+            with open(done, "a") as f:
+                f.write(key + "\n")
+        print(title)
+        raise SystemExit(0)
+EOF
+  ;;
+open)
+  name="$2"
+  [ -n "$name" ] && [ -n "${CMUX_SURFACE_ID:-}" ] || exit 0
+  case "$name" in *"claude agents"*|"Claude Code"|zsh|"") exit 0 ;; esac
+  # Only an exact, unique session name under this directory (the agent view runs with --cwd "$PWD").
+  claude_bin=${CLAUDE_BIN:-$(command -v claude || print -r ~/.local/bin/claude)}
+  hits=$("$claude_bin" agents --json --all 2>/dev/null | NAME="$name" CWD="$PWD" /usr/bin/python3 -I -c '
+import json, os, sys
+n, cwd = os.environ["NAME"].lower(), os.environ["CWD"]
+print(sum(1 for x in json.load(sys.stdin) if (x.get("name") or "").lower() == n and (x.get("cwd") or "").startswith(cwd)))')
+  [ "$hits" = 1 ] || { say "skip '$name': $hits matching sessions"; exit 0; }
+
+  scr() { cmux read-screen --surface "$CMUX_SURFACE_ID" --lines 60 2>/dev/null; }
+  waitfor() {  # waitfor <regex> <tries> [F = fixed string]; 0.25s apart
+    local i flag=-qE; [ "$3" = F ] && flag=-qF
+    for i in $(seq "$2"); do scr | grep $flag -- "$1" && return 0; sleep 0.25; done; return 1
+  }
+  waitfor "describe a task|⌕ n:" 240 || { say "abort '$name': agent view never appeared"; exit 0; }
+  # Agent views running at the same time share one find query, so restores take turns, and a view
+  # opened while another restore's query is still set starts with that query in an open find box.
+  # Esc clears it (ctrl+f there would move the text into the new-session prompt instead).
+  zmodload zsh/system
+  lock="$HOME/.cache/agents-restore.lock"; : >> "$lock"
+  zsystem flock -t 90 "$lock" || { say "abort '$name': lock wait timed out"; exit 0; }
+  if scr | grep -qF "⌕ n:"; then
+    cmux send-key --surface "$CMUX_SURFACE_ID" escape >/dev/null
+    waitfor "describe a task" 20 || { say "abort '$name': leftover find query did not clear"; exit 0; }
+    say "cleared leftover find query before '$name'"
+  fi
+  cmux send-key --surface "$CMUX_SURFACE_ID" ctrl+f >/dev/null
+  waitfor "⌕ n: *$" 20 || { say "abort '$name': find box did not open empty"; exit 0; }
+  cmux send --surface "$CMUX_SURFACE_ID" -- "$name" >/dev/null
+  waitfor "⌕ n:$name" 20 F || { say "abort '$name': find box text mismatch"; exit 0; }
+  if scr | grep -q "no sessions match" || ! scr | grep -qE "enter to (open|return)"; then
+    say "abort '$name': no openable match in find results"; exit 0
+  fi
+  cmux send-key --surface "$CMUX_SURFACE_ID" enter >/dev/null
+  waitfor "← [0-9]+ agen" 40 && say "opened '$name'" || say "pressed enter for '$name' but session view not confirmed"
+  ;;
+esac
+exit 0

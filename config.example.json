@@ -1,0 +1,18 @@
+{
+  "projects_root": "~/Projects",
+  "company_dirs": ["~/Projects/acme-corp"],
+  "test_apps": {
+    "bundle_prefix": "com.acme.desktop.",
+    "exempt": ["com.acme.desktop.app", "com.acme.desktop.dev"],
+    "repo": "acme-org/acme-app",
+    "dev_binary": "acme-desktop",
+    "helpers": ["acme-hld"],
+    "mutation_dir_prefix": "acme-mutate-",
+    "keep_target_globs": ["*/bundle/macos/*TestApp.app"]
+  },
+  "extra_orphan_helpers": ["some-mcp-server --stdio"],
+  "backup_dir": "~/Documents/backups",
+  "backup_per_file_dirs": ["nightly"],
+  "pane_wrapper": {"panes_file": "~/.config/my-launcher/panes", "command": "~/.local/bin/my-launcher"},
+  "nap_bin": "~/Projects/nap/bin/nap"
+}

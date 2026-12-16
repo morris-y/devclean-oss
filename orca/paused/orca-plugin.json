@@ -1,0 +1,39 @@
+{
+  "manifestVersion": 2,
+  "id": "paused",
+  "name": "Paused sessions",
+  "version": "0.2.0",
+  "description": "Sessions nap paused, with a resume button: Orca drops a tab from its agents list when the agent exits.",
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "paused",
+        "title": "Paused sessions",
+        "icon": "pause",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "pause-tab",
+        "title": "暫停這個分頁的 session",
+        "when": "workspace"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "pause-tab",
+        "key": "Mod+Alt+P",
+        "when": "workspace"
+      }
+    ]
+  },
+  "capabilities": []
+}
