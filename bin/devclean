@@ -7,7 +7,7 @@ Policy:
     gstack browse daemons -> stop if up > 24h.
   - Worktrees: remove if no commit and no file change for 1 day (IDLE_WT). Never remove one that is
     locked, dirty, or holds commits not on any remote. The branch itself is kept. Build output never counts as
-    dirty or as data: dist-electron/, src-tauri/gen/, src-tauri/resources/bin/, .test-build*/ and a
+    dirty or as data: dist-electron/, dist-cli/, src-tauri/gen/, src-tauri/resources/bin/, .test-build*/ and a
     node_modules symlink (merged desktop-app worktrees were previously kept for these alone).
   - Rust build output (git-ignored target/, target-*) in a linked worktree goes once the worktree and the
     target itself are untouched for 6h and no process has a file in it open or names it.
@@ -157,7 +157,7 @@ def real_changes(porcelain):
     return [l for l in porcelain.splitlines() if l and not (l.startswith("??") and is_build_path(l[3:].strip('"').rstrip("/")))]
 
 
-APP_BUILD = ("dist-electron/", "src-tauri/gen/", "src-tauri/resources/bin/")  # Electron/Tauri build
+APP_BUILD = ("dist-electron/", "dist-cli/", "src-tauri/gen/", "src-tauri/resources/bin/")  # Electron/Tauri/CLI build
 # output in desktop-app worktrees previously read as research data, preventing merged worktrees from being removed
 
 
@@ -966,7 +966,7 @@ def wt_selftest():
         g("add", ".", cwd=repo); g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", cwd=repo)
         g("push", "-q", "origin", "HEAD", cwd=repo)
         wts = {}
-        (repo / ".gitignore").write_text("target/\ntarget-*/\napp/dist-electron/\napp/src-tauri/gen/\napp/.test-build*/\n")
+        (repo / ".gitignore").write_text("target/\ntarget-*/\napp/dist-electron/\napp/dist-cli/\napp/src-tauri/gen/\napp/.test-build*/\n")
         (repo / "app/src-tauri").mkdir(parents=True)
         (repo / "app/src-tauri/tauri.conf.json").write_text("{}")
         g("add", ".", cwd=repo); g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ignore", cwd=repo)
@@ -981,7 +981,7 @@ def wt_selftest():
             (wt / "target-verify/release").mkdir(parents=True)
             (wt / "target-verify/release/bin").write_text("x")
             wts[name] = wt
-        for sub in ("app/dist-electron", "app/src-tauri/gen/schemas", "app/.test-build-8615"):
+        for sub in ("app/dist-electron", "app/dist-cli", "app/src-tauri/gen/schemas", "app/.test-build-8615"):
             (wts["pushed"] / sub).mkdir(parents=True)
             (wts["pushed"] / sub / "x").write_text("x" * 100)
         (wts["data"] / "results.csv").write_text("a,b\n")
